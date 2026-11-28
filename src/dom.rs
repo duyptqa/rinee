@@ -1,0 +1,289 @@
+//! Mapping between DOM positions and source byte offsets.
+//!
+//! The view (see `rinee_core::html`) puts every source byte in a leaf run
+//! `<span data-o>` (offset relative to its block) inside a top-level block
+//! `<div class="b">`, and
+//! replaces some ranges with widgets carrying `data-ws`/`data-we`. DOM
+//! offsets count UTF-16 code units; source offsets count UTF-8 bytes.
+
+use wasm_bindgen::JsCast;
+use wasm_bindgen::JsValue;
+use wasm_bindgen::prelude::wasm_bindgen;
+use web_sys::{Element, Node};
+
+#[wasm_bindgen(inline_js = "
+export function set_highlight(name, ranges) {
+  if (!globalThis.CSS || !CSS.highlights || typeof Highlight === 'undefined') return;
+  if (ranges.length === 0) CSS.highlights.delete(name);
+  else CSS.highlights.set(name, new Highlight(...ranges));
+}
+export function caret_at_point(x, y) {
+  if (document.caretPositionFromPoint) {
+    const p = document.caretPositionFromPoint(x, y);
+    return p ? [p.offsetNode, p.offset] : null;
+  }
+  if (document.caretRangeFromPoint) {
+    const r = document.caretRangeFromPoint(x, y);
+    return r ? [r.startContainer, r.startOffset] : null;
+  }
+  return null;
+}
+export function read_data_url(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result);
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(file);
+  });
+}")]
+extern "C" {
+    /// Paints `ranges` with the CSS custom highlight `name` (`::highlight(name)`);
+    /// no ranges removes it. Does nothing where the API is missing.
+    pub fn set_highlight(name: &str, ranges: &js_sys::Array);
+    /// The DOM position under a viewport point, as `[node, offset]`, or null.
+    fn caret_at_point(x: f64, y: f64) -> JsValue;
+    /// Reads a file as a `data:` URL (a promise of a string).
+    fn read_data_url(file: &web_sys::File) -> js_sys::Promise;
+}
+
+/// The DOM position under a viewport point.
+pub fn point_at(x: f64, y: f64) -> Option<(Node, u32)> {
+    let v = caret_at_point(x, y);
+    let a: &js_sys::Array = v.dyn_ref()?;
+    let node: Node = a.get(0).dyn_into().ok()?;
+    Some((node, a.get(1).as_f64()? as u32))
+}
+
+/// Reads a file as a `data:` URL.
+pub async fn data_url(file: &web_sys::File) -> Result<String, String> {
+    let v = wasm_bindgen_futures::JsFuture::from(read_data_url(file)).await.map_err(|e| format!("{e:?}"))?;
+    v.as_string().ok_or_else(|| "unreadable file".to_owned())
+}
+
+/// The UTF-8 byte length of the first `units` UTF-16 code units of `s`.
+pub fn utf16_to_utf8(s: &str, units: u32) -> usize {
+    let mut seen = 0u32;
+    for (i, c) in s.char_indices() {
+        if seen >= units {
+            return i;
+        }
+        seen += c.len_utf16() as u32;
+    }
+    s.len()
+}
+
+/// The UTF-16 length of the first `bytes` bytes of `s`.
+pub fn utf8_to_utf16(s: &str, bytes: usize) -> u32 {
+    s[..bytes.min(s.len())].chars().map(|c| c.len_utf16() as u32).sum()
+}
+
+fn attr_usize(el: &Element, name: &str) -> Option<usize> {
+    el.get_attribute(name)?.parse().ok()
+}
+
+fn run_text(el: &Element) -> String {
+    el.text_content().unwrap_or_default()
+}
+
+/// Maps DOM positions in the editor to source offsets. Block starts come
+/// from the editor's own list, so the DOM never stores absolute offsets
+/// (which would all change on every keystroke).
+pub struct Map<'a> {
+    pub root: &'a Element,
+    /// The top-level block elements, in order.
+    pub blocks: &'a [Element],
+    /// The source offset where each block starts.
+    pub starts: &'a [usize],
+}
+
+impl Map<'_> {
+    /// The absolute source offset of the block containing `el`.
+    pub fn block_base(&self, el: &Element) -> Option<usize> {
+        let block = el.closest(".b").ok()??;
+        let i = self.blocks.iter().position(|b| *b == block)?;
+        self.starts.get(i).copied()
+    }
+
+    /// The source range a run or widget element stands for.
+    fn element_range(&self, el: &Element) -> Option<(usize, usize)> {
+        let base = self.block_base(el)?;
+        if let Some(o) = attr_usize(el, "data-o") {
+            return Some((base + o, base + o + run_text(el).len()));
+        }
+        let ws = attr_usize(el, "data-ws")?;
+        let we = attr_usize(el, "data-we")?;
+        Some((base + ws, base + we))
+    }
+
+    /// The enclosing widget of `node`, if any.
+    fn widget_of(&self, node: &Node) -> Option<Element> {
+        let el = if let Some(e) = node.dyn_ref::<Element>() { e.clone() } else { node.parent_element()? };
+        let w = el.closest("[data-ws]").ok()??;
+        self.root.contains(Some(&w)).then_some(w)
+    }
+
+    /// Maps a DOM position inside the editor to a source offset.
+    pub fn to_source(&self, node: &Node, offset: u32) -> Option<usize> {
+        if !self.root.contains(Some(node)) {
+            return None;
+        }
+        if let Some(w) = self.widget_of(node) {
+            return self.element_range(&w).map(|(s, _)| s);
+        }
+        if node.node_type() == Node::TEXT_NODE {
+            let run = node.parent_element()?;
+            let (start, _) = self.element_range(&run)?;
+            let text = node.text_content().unwrap_or_default();
+            // A run holds one text node; count any preceding siblings too.
+            let mut before = 0;
+            let mut sib = node.previous_sibling();
+            while let Some(s) = sib {
+                before += s.text_content().unwrap_or_default().len();
+                sib = s.previous_sibling();
+            }
+            return Some(start + before + utf16_to_utf8(&text, offset));
+        }
+        let el: &Element = node.dyn_ref()?;
+        let children = el.child_nodes();
+        if let Some(child) = children.get(offset)
+            && let Some(pos) = self.first_offset(&child)
+        {
+            return Some(pos);
+        }
+        // After the last run-bearing child (or before a `<br>`): the end of
+        // the last run before the position.
+        for i in (0..offset.min(children.length())).rev() {
+            if let Some(prev) = children.get(i).and_then(|c| c.dyn_into::<Element>().ok())
+                && let Some(end) = self.element_range(&prev).map(|(_, e)| e).or_else(|| self.last_end(&prev))
+            {
+                return Some(end);
+            }
+        }
+        if el == self.root {
+            return None;
+        }
+        self.first_offset(el.as_ref())
+    }
+
+    /// The source positions equivalent to `pos` because hidden runs (syntax
+    /// markers away from the caret) lie between them and the visible text.
+    pub fn hidden_extent(&self, node: &Node, pos: usize) -> (usize, usize) {
+        let el = if let Some(e) = node.dyn_ref::<Element>() { Some(e.clone()) } else { node.parent_element() };
+        let Some(block) = el.and_then(|e| e.closest(".b").ok().flatten()) else { return (pos, pos) };
+        let Some(base) = self.block_base(&block) else { return (pos, pos) };
+        let Ok(runs) = block.query_selector_all("[data-o]") else { return (pos, pos) };
+        let mut hidden: Vec<(usize, usize)> = Vec::new();
+        for i in 0..runs.length() {
+            let Some(run) = runs.get(i).and_then(|n| n.dyn_into::<Element>().ok()) else { continue };
+            let Some(o) = attr_usize(&run, "data-o") else { continue };
+            let len = run_text(&run).len();
+            if len > 0 && !visible(&run) && run.closest("[data-ws]").ok().flatten().is_none() {
+                hidden.push((base + o, base + o + len));
+            }
+        }
+        let (mut lo, mut hi) = (pos, pos);
+        while let Some(&(_, e)) = hidden.iter().find(|&&(s, _)| s == hi) {
+            hi = e;
+        }
+        while let Some(&(s, _)) = hidden.iter().find(|&&(_, e)| e == lo) {
+            lo = s;
+        }
+        (lo, hi)
+    }
+
+    /// The source offset where `node`'s content starts.
+    fn first_offset(&self, node: &Node) -> Option<usize> {
+        let el = match node.dyn_ref::<Element>() {
+            Some(e) => e.clone(),
+            None => return self.to_source(node, 0),
+        };
+        if el.has_attribute("data-o") || el.has_attribute("data-ws") {
+            return self.element_range(&el).map(|(s, _)| s);
+        }
+        if el.class_list().contains("b") {
+            return self.block_base(&el);
+        }
+        let first = el.query_selector("[data-o], [data-ws]").ok()??;
+        self.element_range(&first).map(|(s, _)| s)
+    }
+
+    fn last_end(&self, el: &Element) -> Option<usize> {
+        let all = el.query_selector_all("[data-o], [data-ws]").ok()?;
+        let last = all.get(all.length().checked_sub(1)?)?;
+        self.element_range(last.dyn_ref()?).map(|(_, e)| e)
+    }
+}
+
+fn visible(el: &Element) -> bool {
+    el.get_client_rects().length() > 0
+}
+
+/// Where a source offset is in the DOM.
+pub enum Point {
+    /// Inside a text node (or an empty run element) at a UTF-16 offset.
+    In(Node, u32),
+    Before(Element),
+    After(Element),
+}
+
+/// Maps a source offset to a DOM position inside a block element whose
+/// absolute start is `block_start`.
+pub fn to_dom(block: &Element, block_start: usize, pos: usize) -> Option<Point> {
+    let rel = pos.checked_sub(block_start)?;
+    let nodes = block.query_selector_all("[data-o], [data-ws]").ok()?;
+    let mut boundary: Option<Point> = None;
+    let mut empty_run: Option<Element> = None;
+    for i in 0..nodes.length() {
+        let Some(el) = nodes.get(i).and_then(|n| n.dyn_into::<Element>().ok()) else { continue };
+        if let Some(ws) = attr_usize(&el, "data-ws") {
+            let we = attr_usize(&el, "data-we").unwrap_or(ws);
+            if rel == ws && boundary.is_none() {
+                return Some(Point::Before(el));
+            }
+            if rel == we {
+                boundary = Some(Point::After(el.clone()));
+            }
+            continue;
+        }
+        // Runs inside widgets are display-only.
+        if el.closest("[data-ws]").ok().flatten().is_some() {
+            continue;
+        }
+        let Some(o) = attr_usize(&el, "data-o") else { continue };
+        let text = run_text(&el);
+        let end = o + text.len();
+        if text.is_empty() {
+            if o == rel && empty_run.is_none() {
+                empty_run = Some(el);
+            }
+            continue;
+        }
+        if !(o <= rel && rel <= end) || !visible(&el) {
+            continue;
+        }
+        let node = el.first_child()?;
+        let point = Point::In(node, utf8_to_utf16(&text, rel - o));
+        if rel < end {
+            return Some(point);
+        }
+        // At the end of a run: prefer the start of a following run.
+        boundary = Some(point);
+    }
+    boundary.or_else(|| empty_run.map(|e| Point::In(e.into(), 0)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn utf16_conversions() {
+        let s = "aé😀b";
+        assert_eq!(utf16_to_utf8(s, 0), 0);
+        assert_eq!(utf16_to_utf8(s, 2), 3);
+        assert_eq!(utf16_to_utf8(s, 4), 7);
+        assert_eq!(utf16_to_utf8(s, 99), s.len());
+        assert_eq!(utf8_to_utf16(s, 7), 4);
+        assert_eq!(utf8_to_utf16(s, s.len()), 5);
+    }
+}
