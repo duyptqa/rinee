@@ -811,7 +811,6 @@ try {
           return 2;
         }
         if (cmd === "export_pdf") return [];
-        if (cmd === "export_png") { await new Promise(r => setTimeout(r, 150)); return []; }
         if (cmd === "print_pdf") return preset("printWarnings", []);
         if (cmd === "clipboard_text") return "<b>bold</b> *as typed*";
         if (cmd === "documents_under") return window.__under ?? [];
@@ -824,19 +823,12 @@ try {
         }
         if (cmd === "list_folder") return window.__folders?.[args.dir] ?? { folders: [], documents: window.__docs ?? [] };
         if (cmd === "drop_info") return window.__dropInfo ?? { text: null, copy: false };
-        if (cmd === "format_citations") {
-          if (args.bibliography === "gone.bib") throw "gone.bib: not found";
-          const keys = args.keys.filter(k => k !== "nobody");
-          return { cites: Object.fromEntries(keys.map((k, i) => [k, "[" + (i + 1) + "]"])), entries: keys.map((k, i) => "[" + (i + 1) + "] " + k), missing: args.keys.includes("nobody") ? ["nobody"] : [], available: [["knuth:84", "Knuth 1984 · The TeXbook"]] };
-        }
-        if (cmd === "render_math" && args.math.includes("\\\\")) throw "unknown variable: lpha. LaTeX hint";
-        if (cmd === "render_math" && args.math.trim() === "drawn") return '<svg class="drawn"></svg>';
         if (cmd === "render_diagram") {
           if (args.code.includes("A --> B")) return '<svg class="drawn"><text>A</text><text>B</text></svg>';
           throw "unexpected token";
         }
         if (cmd === "image_src" && args.url === "shown.png") return "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
-        if (cmd === "render_math" || cmd === "image_src") throw "unavailable";
+        if (cmd === "image_src") throw "unavailable";
         return null;
       } },
       webviewWindow: { getCurrentWebviewWindow: () => ({ listen: async (name, cb) => { (__listeners[name] ??= []).push(cb); return () => {}; } }) },
@@ -1181,9 +1173,9 @@ try {
     await load("See $\\alpha$ here.\n\nEnd", 23);
     await sleep(150);
     const title = await evaluate("document.querySelector('.math-error')?.title");
-    const ok = title === "unknown variable: lpha. LaTeX hint";
+    const ok = title === "`\\` escapes ASCII punctuation only; write `@alpha`";
     results.push(ok);
-    console.log(ok ? "  ok  a formula that fails to render says why" : `FAIL  math error (${title})`);
+    console.log(ok ? "  ok  a formula that doesn't parse says why" : `FAIL  math error (${title})`);
   }
 
   {
@@ -1305,69 +1297,6 @@ try {
     results.push(ok);
     console.log(ok ? "  ok  a copied section keeps its number" : `FAIL  rich copy of a part (${JSON.stringify(c)})`);
   }
-  {
-    await reloadApp();
-    await load("---\nbibliography: refs.bib\n---\nAs @knuth shows");
-    await type(".");
-    // Citations are formatted after a pause in typing, before any copy.
-    await sleep(2400);
-    await evaluate(`document.addEventListener("copy", e => {
-      window.__copied = { html: e.clipboardData.getData("text/html") };
-    }, { once: true })`);
-    await send("Runtime.evaluate", { expression: `__listeners["menu"][0]({ payload: "copy_rich" })`, userGesture: true });
-    const c = await evaluate("window.__copied");
-    const ok = !!c?.html.includes('As <span class="cite">[1]</span> shows.') && c.html.includes("<li>[1] knuth</li>");
-    results.push(ok);
-    console.log(ok ? "  ok  a rich copy cites the bibliography" : `FAIL  rich copy citations (${JSON.stringify(c)})`);
-  }
-  {
-    await reloadApp();
-    await load("---\nbibliography: refs.bib\n---\nAs @knuth and @nobody show");
-    await type(".");
-    await sleep(2400);
-    const marked = await evaluate(`[...document.querySelectorAll('.ref.missing')].map(e => e.textContent + ":" + e.title).join()`);
-    await load("---\nbibliography: gone.bib\n---\nAs @knuth shows");
-    await type(".");
-    await sleep(2400);
-    const gone = await evaluate(`[...document.querySelectorAll('.ref.missing')].map(e => e.textContent).join()`);
-    const ok = marked === "@nobody:Not in the bibliography" && gone === "@knuth";
-    results.push(ok);
-    console.log(ok ? "  ok  citations the bibliography lacks are marked as you type" : `FAIL  uncited marks (${marked} / ${gone})`);
-  }
-  {
-    await reloadApp();
-    await load("---\nbibliography: refs.bib\n---\nAs @knuth shows");
-    await type(".");
-    await sleep(2400);
-    const asks = () => evaluate("__calls.filter(c => c === 'format_citations').length");
-    const first = await asks();
-    // An unchanged document is not formatted again after another pause...
-    await type(" ");
-    await key("Backspace");
-    await sleep(2400);
-    const paused = await asks();
-    // ...but coming back to the window reads the bibliography again.
-    await evaluate("window.dispatchEvent(new Event('focus'))");
-    await sleep(150);
-    const focused = await asks();
-    const ok = first === 1 && paused === 1 && focused === 2;
-    results.push(ok);
-    console.log(ok ? "  ok  returning to the window rereads the bibliography" : `FAIL  bibliography reread (${first}, ${paused}, ${focused})`);
-  }
-  await reloadApp();
-  await test("typing @ suggests bibliography keys", "---\nbibliography: refs.bib\n---\nSee @knuth:84.\n\nAs ‸", async () => {
-    // The keys arrive after a pause in typing.
-    await type(".");
-    await sleep(2400);
-    await key("Backspace");
-    await type("@kn");
-    await sleep(80);
-    await expectEq(
-      "[...document.querySelectorAll('.completion li')].map(li => [...li.children].map(c => c.textContent).join(' ')).join(' / ')",
-      "knuth:84 Knuth 1984 · The TeXbook",
-    );
-    await key("Enter");
-  }, "---\nbibliography: refs.bib\n---\nSee @knuth:84.\n\nAs @knuth:84‸");
 
   {
     await reloadApp({ disk: "See [the ideas]" });
@@ -1533,14 +1462,14 @@ try {
   }
   {
     await reloadApp();
-    await load("---\ntitle: Q4 plan\n---\nShip **today**, $drawn$ and $raw$.\n\nEnd", 0);
+    await load("---\ntitle: Q4 plan\n---\nShip **today** and $raw$.\n\nEnd", 0);
     await sleep(150);
     await evaluate(`__listeners["menu"][0]({ payload: "export_html" })`);
     await sleep(100);
     const a = await evaluate("__args.write_file");
     const ok = !!a && a.path === "/docs/report.md" && a.text.startsWith("<!doctype html>")
       && a.text.includes("<title>Q4 plan</title>")
-      && a.text.includes('<p>Ship <strong>today</strong>, <svg class="drawn"></svg> and <code class="math">raw</code>.</p>');
+      && a.text.includes('<p>Ship <strong>today</strong> and <code class="math">raw</code>.</p>');
     results.push(ok);
     console.log(ok ? "  ok  export HTML saves a web page" : `FAIL  export HTML (${JSON.stringify(a)?.slice(0, 200)})`);
   }
@@ -1924,28 +1853,6 @@ try {
     console.log(ok ? "  ok  an exported page finds the document's images" : `FAIL  export HTML images (${a?.text?.match(/<img[^>]*>/)})`);
   }
   {
-    await reloadApp();
-    await load("---\nbibliography: refs.bib\ncitation-style: apa\n---\nAs @knuth shows.", 0);
-    await evaluate(`__listeners["menu"][0]({ payload: "export_html" })`);
-    await sleep(100);
-    const asked = await evaluate("__args.format_citations");
-    const a = await evaluate("__args.write_file");
-    const ok = asked?.bibliography === "refs.bib" && asked.style === "apa" && asked.lang === "en"
-      && JSON.stringify(asked.keys) === '["knuth"]'
-      && a?.text.includes('As <span class="cite">[1]</span> shows.') && a.text.includes("<li>[1] knuth</li>");
-    results.push(ok);
-    console.log(ok ? "  ok  an exported page carries citations and the bibliography" : `FAIL  export HTML citations (${JSON.stringify(asked)} ${a?.text?.slice(-300)})`);
-  }
-  {
-    await reloadApp();
-    await load("---\nbibliography: refs.bib\n---\nAs @nobody shows.", 0);
-    await evaluate(`__listeners["menu"][0]({ payload: "export_html" })`);
-    await sleep(100);
-    const wrote = await evaluate("__calls.includes('write_file')");
-    results.push(!wrote);
-    console.log(!wrote ? "  ok  an unknown citation stops the HTML export" : "FAIL  HTML export wrote despite an unknown key");
-  }
-  {
     // Its path, so images are found beside it.
     await reloadApp({ disk: "# Plan\n\nShip it.", savePath: "/docs/out/report.docx" });
     await openFile("/docs/notes/plan.md");
@@ -1956,20 +1863,6 @@ try {
       && a.docPath === "/docs/notes/plan.md";
     results.push(ok);
     console.log(ok ? "  ok  File > Export Word sends the document to be written" : `FAIL  export Word (${JSON.stringify(a)})`);
-  }
-  {
-    await reloadApp({ disk: "# Plan\n\nShip it.", savePath: "/docs/out/plan.png" });
-    await openFile("/docs/notes/plan.md");
-    await evaluate(`__listeners["menu"][0]({ payload: "export_image" })`);
-    await sleep(60);
-    const working = await evaluate("document.querySelector('.status-msg').textContent");
-    await sleep(200);
-    const done = await evaluate("document.querySelector('.status-msg').textContent");
-    const a = await evaluate("__args.export_png");
-    const ok = a?.outPath === "/docs/out/plan.png" && a.markdown === "# Plan\n\nShip it."
-      && a.docPath === "/docs/notes/plan.md" && working === "Exporting image…" && done === "Exported plan.png";
-    results.push(ok);
-    console.log(ok ? "  ok  File > Export Image sends the document to be drawn" : `FAIL  export image (${JSON.stringify(a)}, ${working}, ${done})`);
   }
   {
     await reloadApp();

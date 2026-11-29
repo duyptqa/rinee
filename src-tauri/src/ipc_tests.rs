@@ -92,16 +92,13 @@ fn saving_over_changes_made_elsewhere_needs_confirmation() {
 }
 
 #[test]
-fn images_and_math() {
+fn images_and_diagrams() {
     let (_app, w) = app();
     let dir = temp_dir("img");
     std::fs::write(dir.join("a.svg"), "<svg/>").unwrap();
     let doc = dir.join("doc.md").to_string_lossy().into_owned();
     let src = call(&w, "image_src", json!({ "docPath": doc, "url": "a.svg" })).unwrap();
     assert!(src.as_str().unwrap().starts_with("data:image/svg+xml;base64,"));
-    let svg = call(&w, "render_math", json!({ "math": "x^2", "display": false })).unwrap();
-    assert!(svg.as_str().unwrap().starts_with("<svg"));
-    assert!(call(&w, "render_math", json!({ "math": "frac(", "display": true })).is_err());
     let svg = call(&w, "render_diagram", json!({ "code": "flowchart LR\n  A --> B" })).unwrap();
     assert!(svg.as_str().unwrap().starts_with("<svg"));
     assert!(call(&w, "render_diagram", json!({ "code": "flowchart LR\n  A -->" })).is_err());
@@ -134,8 +131,6 @@ fn export_typst_writes_the_source() {
     call(&w, "export_typst", json!({ "markdown": "# Title\r\n\nH~2~O and $x$.", "outPath": out })).unwrap();
     let source = std::fs::read_to_string(&out).unwrap();
     assert!(source.contains("= Title") && source.contains("H#sub[2];O and $x$."), "{source}");
-    // It compiles as it is.
-    rinee_pdf::Compiler::new().typst_to_pdf(&source, &dir).unwrap();
     std::fs::remove_dir_all(dir).ok();
 }
 
@@ -149,11 +144,8 @@ fn export_pdf_writes_a_file() {
             .unwrap();
     assert_eq!(warnings, json!([]));
     assert!(std::fs::read(&out).unwrap().starts_with(b"%PDF"));
-    // A missing image is a warning; the PDF has a placeholder.
-    let warned = call(&w, "export_pdf", json!({ "markdown": "![](missing.png)", "docPath": null, "outPath": out }));
-    assert!(warned.unwrap()[0].as_str().is_some_and(|w| w.contains("missing.png was not found")));
-    let errors = call(&w, "export_pdf", json!({ "markdown": "$$\nfrac(a\n$$", "docPath": null, "outPath": out }));
-    assert!(errors.unwrap_err().as_array().is_some_and(|e| !e.is_empty()));
+    let missing = dir.join("no/such/dir/out.pdf").to_string_lossy().into_owned();
+    assert!(call(&w, "export_pdf", json!({ "markdown": "x", "docPath": null, "outPath": missing })).is_err());
     std::fs::remove_dir_all(dir).ok();
 }
 
@@ -301,26 +293,6 @@ fn menu_settings_are_remembered_for_rebuilds() {
     call(&other, "set_menu_checked", json!({ "id": "toggle_focus_mode", "checked": true })).unwrap();
     let got: Vec<(String, String)> = rx.try_iter().collect();
     assert_eq!(got, [("doc-2".to_owned(), r#"{"id":"toggle_focus_mode","checked":true}"#.to_owned())]);
-    std::fs::remove_dir_all(dir).ok();
-}
-
-#[test]
-fn citations_are_formatted_from_the_documents_folder() {
-    let (_app, w) = app();
-    let dir = temp_dir("cite");
-    std::fs::write(dir.join("refs.bib"), "@book{k, title = {T}, author = {Knuth, Donald}, year = {1984}}").unwrap();
-    let doc = dir.join("doc.md").to_string_lossy().into_owned();
-    let args =
-        |keys: Value| json!({ "docPath": doc, "bibliography": "refs.bib", "style": "apa", "lang": "en", "keys": keys });
-    let c = call(&w, "format_citations", args(json!(["k"]))).unwrap();
-    assert_eq!(c["cites"]["k"], "(Knuth, 1984)");
-    assert_eq!(c["entries"].as_array().map(Vec::len), Some(1));
-    let c = call(&w, "format_citations", args(json!(["nobody", "k"]))).unwrap();
-    assert_eq!(c["missing"], json!(["nobody"]));
-    assert_eq!(c["available"], json!([["k", "Knuth 1984 · T"]]));
-    let mut gone = args(json!(["k"]));
-    gone["bibliography"] = json!("none.bib");
-    assert!(call(&w, "format_citations", gone).is_err());
     std::fs::remove_dir_all(dir).ok();
 }
 

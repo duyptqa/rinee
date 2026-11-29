@@ -119,7 +119,6 @@ pub struct Editor {
     parsed_rev: Option<u64>,
     view: Vec<ViewBlock>,
     elems: Vec<Element>,
-    math: HashMap<(String, bool), Res>,
     /// Mermaid diagrams, by their code.
     diagrams: HashMap<String, Res>,
     images: HashMap<String, Res>,
@@ -156,8 +155,6 @@ pub struct Editor {
     /// HTML (empty for none) and plain text for the copy that `copy_rich`
     /// triggers.
     rich_copy: Option<(String, String)>,
-    /// Citations as formatted for the bibliography, for rich copies.
-    citations: rinee_core::export::Citations,
     /// Whether typed brackets get their closer.
     pair_brackets: bool,
     /// What Ctrl+K last deleted, for Ctrl+Y.
@@ -197,7 +194,6 @@ impl Editor {
                 parsed_rev: None,
                 view: Vec::new(),
                 elems: Vec::new(),
-                math: HashMap::new(),
                 diagrams: HashMap::new(),
                 images: HashMap::new(),
                 piece_cache: HashMap::new(),
@@ -215,7 +211,6 @@ impl Editor {
                 key_moved: false,
                 dom_selection: Default::default(),
                 rich_copy: None,
-                citations: Default::default(),
                 pair_brackets: true,
                 killed: String::new(),
                 dragging: None,
@@ -774,14 +769,11 @@ impl Editor {
     fn render(&mut self) -> bool {
         self.parse();
         let lookup = Lookup {
-            math: &self.math,
             diagrams: &self.diagrams,
             images: &self.images,
             numbering: &self.numbering,
-            missing_math: Default::default(),
             missing_diagrams: Default::default(),
             missing_images: Default::default(),
-            uncited: &self.citations.missing,
             anchors: &self.anchors,
         };
         let text = self.buf.text();
@@ -808,7 +800,6 @@ impl Editor {
             new_view.push(ViewBlock { span: piece.span.clone(), html });
         }
         self.piece_cache = cache;
-        let missing_math = lookup.missing_math.into_inner();
         let missing_diagrams = lookup.missing_diagrams.into_inner();
         let missing_images = lookup.missing_images.into_inner();
 
@@ -863,37 +854,16 @@ impl Editor {
         self.view = new_view;
         // An empty document shows a placeholder.
         let _ = self.root.toggle_attribute_with_force("data-empty", self.buf.text().is_empty());
-        self.fetch(missing_math, missing_images);
+        self.fetch(missing_images);
         self.fetch_diagrams(missing_diagrams);
         self.paint_search();
         changed
     }
 
-    /// Requests formulas and images the view is waiting for.
-    fn fetch(&mut self, math: Vec<(String, bool)>, images: Vec<String>) {
+    /// Requests images the view is waiting for.
+    fn fetch(&mut self, images: Vec<String>) {
         if !tauri::available() {
             return;
-        }
-        for key in math {
-            if self.math.contains_key(&key) {
-                continue;
-            }
-            self.math.insert(key.clone(), Res::Pending);
-            let me = self.me.clone();
-            wasm_bindgen_futures::spawn_local(async move {
-                #[derive(Serialize)]
-                struct Args<'a> {
-                    math: &'a str,
-                    display: bool,
-                }
-                let r: Result<String, String> =
-                    tauri::invoke("render_math", &Args { math: &key.0, display: key.1 }).await;
-                if let Some(ed) = me.upgrade() {
-                    let mut ed = ed.borrow_mut();
-                    ed.math.insert(key, r.map_or_else(Res::Failed, Res::Ready));
-                    ed.refresh();
-                }
-            });
         }
         for url in images {
             if self.images.contains_key(&url) {
@@ -1071,7 +1041,7 @@ impl Editor {
         let text = self.buf.text();
         let found = sel.is_empty().then(|| {
             let reference = edit::reference_prefix(text, &self.doc, sel.head).map(|r| {
-                let items = refs::suggestions(&self.numbering.targets, &self.citations.available, &text[r.clone()]);
+                let items = refs::suggestions(&self.numbering.targets, &[], &text[r.clone()]);
                 (r, items)
             });
             // After `](#`, the headings a link can go to.
@@ -1503,27 +1473,6 @@ impl Editor {
         }
     }
 
-    /// A formula's SVG, if the editor has already rendered it.
-    pub fn rendered_math(&self, math: &str, display: bool) -> Option<String> {
-        match self.math.get(&(math.to_owned(), display)) {
-            Some(Res::Ready(svg)) => Some(svg.clone()),
-            _ => None,
-        }
-    }
-
-    /// Copies the selection, or the whole document when nothing is
-    /// selected, as formatted text for mail and word processors (with
-    /// the Markdown as plain text). False when the copy failed.
-    /// The citations rich copies use.
-    /// Keys it lacks are marked in the text.
-    pub fn set_citations(&mut self, citations: rinee_core::export::Citations) {
-        let remark = citations.missing != self.citations.missing;
-        self.citations = citations;
-        if remark {
-            self.refresh();
-        }
-    }
-
     /// Copies the selection, or the whole document, as formatted text.
     /// When the webview won't copy (WebKit only copies in a user gesture,
     /// which a menu command sent to the page isn't), gives back the HTML
@@ -1545,11 +1494,14 @@ impl Editor {
                 _ => None,
             };
             let (html, text) = if range.is_empty() {
-                (rinee_core::export::to_html_cited(&ed.doc, &ed.citations, &images), ed.buf.text().to_owned())
+                (rinee_core::export::to_html_cited(&ed.doc, &Default::default(), &images), ed.buf.text().to_owned())
             } else {
                 let text = ed.buf.text()[range.clone()].to_owned();
                 let part = rinee_core::parse(&text);
-                (rinee_core::export::to_html_part_cited(&ed.doc, range.start, &part, &ed.citations, &images), text)
+                (
+                    rinee_core::export::to_html_part_cited(&ed.doc, range.start, &part, &Default::default(), &images),
+                    text,
+                )
             };
             ed.rich_copy = Some(if as_code { (String::new(), html) } else { (format!("{RINEE_HTML}{html}"), text) });
             ed.root.clone()
@@ -1700,15 +1652,11 @@ fn paste_nodes(parent: &web_sys::Node) -> Vec<rinee_core::paste::Node> {
 
 /// Looks up rendered resources, noting which are missing.
 struct Lookup<'a> {
-    math: &'a HashMap<(String, bool), Res>,
     diagrams: &'a HashMap<String, Res>,
     images: &'a HashMap<String, Res>,
     numbering: &'a refs::Numbering,
-    missing_math: RefCell<Vec<(String, bool)>>,
     missing_diagrams: RefCell<Vec<String>>,
     missing_images: RefCell<Vec<String>>,
-    /// Cited keys the bibliography lacks.
-    uncited: &'a [String],
     anchors: &'a std::collections::HashSet<String>,
 }
 
@@ -1724,7 +1672,6 @@ impl Resources for Lookup<'_> {
     fn reference(&self, label: &str) -> RefTarget {
         match self.numbering.targets.get(label) {
             Some(t) => RefTarget::Text(t.text.clone()),
-            None if self.uncited.iter().any(|k| k == label) => RefTarget::Uncited,
             // A citation.
             None if self.numbering.cites => RefTarget::Unknown,
             None => RefTarget::Missing,
@@ -1739,23 +1686,9 @@ impl Resources for Lookup<'_> {
         }
     }
 
-    fn math_svg(&self, math: &str, display: bool) -> Option<String> {
-        let key = (math.to_owned(), display);
-        match self.math.get(&key) {
-            Some(Res::Ready(svg)) => Some(svg.clone()),
-            Some(_) => None,
-            None => {
-                self.missing_math.borrow_mut().push(key);
-                None
-            }
-        }
-    }
-
+    /// Formulas show as their source; one that doesn't parse says why.
     fn math_error(&self, math: &str, display: bool) -> Option<String> {
-        match self.math.get(&(math.to_owned(), display)) {
-            Some(Res::Failed(error)) => Some(error.clone()),
-            _ => None,
-        }
+        rinee_core::math::to_typst(math, display).err().map(|e| rinee_core::math::first_error(&e))
     }
 
     fn diagram_svg(&self, code: &str) -> Option<String> {

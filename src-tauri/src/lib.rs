@@ -1,3 +1,4 @@
+mod docx;
 mod drop;
 mod files;
 #[cfg(test)]
@@ -11,16 +12,10 @@ mod theme;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, Mutex};
+use std::sync::Mutex;
 
-use rinee_pdf::Compiler;
 use serde::Serialize;
 use tauri::{Emitter, Manager, Runtime, State, WindowEvent};
-
-/// Loaded once: scanning system fonts takes a moment, so it starts at launch.
-static COMPILER: LazyLock<Compiler> = LazyLock::new(Compiler::new);
-
-const MATH_CACHE_LIMIT: usize = 4000;
 
 #[derive(Default)]
 struct AppState {
@@ -28,7 +23,6 @@ struct AppState {
     dirty: Mutex<std::collections::HashSet<String>>,
     /// The file each window shows, by label, for those with one.
     paths: Mutex<HashMap<String, String>>,
-    math_cache: Mutex<HashMap<(String, bool), Result<String, String>>>,
     /// Files for windows to open once their frontend asks, by label: the
     /// file the app was launched with, or one sent to a new window.
     pending_open: Mutex<HashMap<String, String>>,
@@ -164,16 +158,18 @@ fn show_in_folder(path: String) -> Result<(), String> {
     tauri_plugin_opener::reveal_item_in_dir(&path).map_err(|e| format!("Cannot show {path}: {e}"))
 }
 
-/// Exports to PDF; returns the warnings, or the errors on failure.
+/// The PDF of a Rin document.
+fn pdf_of(markdown: &str) -> Vec<u8> {
+    rinee_core::pdf::to_pdf(&rinee_core::parse(&markdown.replace("\r\n", "\n").replace('\r', "\n")))
+}
+
+/// Exports to PDF; returns the warnings, or the errors on failure. rinpdf
+/// has no warnings yet; the document's path will find its images.
 #[tauri::command]
-async fn export_pdf(markdown: String, doc_path: Option<String>, out_path: String) -> Result<Vec<String>, Vec<String>> {
+async fn export_pdf(markdown: String, out_path: String) -> Result<Vec<String>, Vec<String>> {
     tauri::async_runtime::spawn_blocking(move || {
-        let root = files::document_root(doc_path.as_deref());
-        let pdf = COMPILER
-            .markdown_to_pdf(&markdown, &root)
-            .map_err(|errs| errs.iter().map(ToString::to_string).collect::<Vec<_>>())?;
-        files::write_atomic(Path::new(&out_path), &pdf.bytes).map_err(|e| vec![e])?;
-        Ok(pdf.warnings.iter().map(ToString::to_string).collect())
+        files::write_atomic(Path::new(&out_path), &pdf_of(&markdown)).map_err(|e| vec![e])?;
+        Ok(Vec::new())
     })
     .await
     .map_err(|e| vec![e.to_string()])?
@@ -182,7 +178,8 @@ async fn export_pdf(markdown: String, doc_path: Option<String>, out_path: String
 /// Writes the Typst source the PDF is made from.
 #[tauri::command]
 fn export_typst(markdown: String, out_path: String) -> Result<(), String> {
-    let source = rinee_pdf::markdown_to_typst(&markdown);
+    let markdown = markdown.replace("\r\n", "\n").replace('\r', "\n");
+    let source = rinee_core::to_typst(&rinee_core::parse(&markdown));
     files::write_atomic(Path::new(&out_path), source.as_bytes())
 }
 
@@ -192,58 +189,22 @@ fn export_typst(markdown: String, out_path: String) -> Result<(), String> {
 async fn print_pdf<R: Runtime>(
     window: tauri::Window<R>,
     markdown: String,
-    doc_path: Option<String>,
     title: String,
 ) -> Result<Vec<String>, Vec<String>> {
-    let pdf = tauri::async_runtime::spawn_blocking(move || {
-        let root = files::document_root(doc_path.as_deref());
-        COMPILER
-            .markdown_to_pdf(&markdown, &root)
-            .map_err(|errs| errs.iter().map(ToString::to_string).collect::<Vec<_>>())
-    })
-    .await
-    .map_err(|e| vec![e.to_string()])??;
-    print::print(&window, pdf.bytes, title).map_err(|e| vec![e])?;
-    Ok(pdf.warnings.iter().map(ToString::to_string).collect())
+    let pdf = tauri::async_runtime::spawn_blocking(move || pdf_of(&markdown)).await.map_err(|e| vec![e.to_string()])?;
+    print::print(&window, pdf, title).map_err(|e| vec![e])?;
+    Ok(Vec::new())
 }
 
-/// Writes the document as a Word file, its formulas as Word equations and
-/// its images, found beside it, embedded.
+/// Writes the document as a Word file, its images, found beside it,
+/// embedded; formulas stay as their source.
 #[tauri::command]
 async fn export_docx(markdown: String, doc_path: Option<String>, out_path: String) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         let root = files::document_root(doc_path.as_deref());
-        let docx = COMPILER.markdown_to_docx(&markdown, &root);
+        let markdown = markdown.replace("\r\n", "\n").replace('\r', "\n");
+        let docx = rinee_core::docx::to_docx_with(&rinee_core::parse(&markdown), &docx::Images { root: &root });
         files::write_atomic(Path::new(&out_path), &docx)
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
-
-/// Citations of `keys` (in the order the text cites them) and the
-/// bibliography, as HTML, for an export other than PDF.
-#[derive(Serialize)]
-struct Citations {
-    cites: HashMap<String, String>,
-    entries: Vec<String>,
-    /// Cited keys the bibliography has no entry for.
-    missing: Vec<String>,
-    /// Every key, with how its entry reads in short.
-    available: Vec<(String, String)>,
-}
-
-#[tauri::command]
-async fn format_citations(
-    doc_path: Option<String>,
-    bibliography: String,
-    style: Option<String>,
-    lang: String,
-    keys: Vec<String>,
-) -> Result<Citations, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let root = files::document_root(doc_path.as_deref());
-        let c = rinee_pdf::format_citations(&root, &bibliography, style.as_deref(), &lang, &keys)?;
-        Ok(Citations { cites: c.cites, entries: c.entries, missing: c.missing, available: c.available })
     })
     .await
     .map_err(|e| e.to_string())?
@@ -251,45 +212,11 @@ async fn format_citations(
 
 /// A Mermaid diagram as SVG, drawn off the main thread (a panic in the
 /// renderer comes back as an error).
-/// The document as one tall PNG image, written to `out_path`; its
-/// warnings, or why it failed.
-#[tauri::command]
-async fn export_png(markdown: String, doc_path: Option<String>, out_path: String) -> Result<Vec<String>, Vec<String>> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let root = files::document_root(doc_path.as_deref());
-        let png = COMPILER
-            .markdown_to_png(&markdown, &root)
-            .map_err(|errs| errs.iter().map(ToString::to_string).collect::<Vec<_>>())?;
-        files::write_atomic(Path::new(&out_path), &png.bytes).map_err(|e| vec![e])?;
-        Ok(png.warnings.iter().map(ToString::to_string).collect())
-    })
-    .await
-    .map_err(|e| vec![e.to_string()])?
-}
-
 #[tauri::command]
 async fn render_diagram(code: String) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || rinee_core::diagram::svg(&code))
         .await
         .map_err(|_| "the diagram could not be drawn".to_owned())?
-}
-
-#[tauri::command]
-async fn render_math(state: State<'_, AppState>, math: String, display: bool) -> Result<String, String> {
-    let key = (math, display);
-    if let Some(hit) = state.math_cache.lock().unwrap().get(&key) {
-        return hit.clone();
-    }
-    let (math, display) = key.clone();
-    let result = tauri::async_runtime::spawn_blocking(move || COMPILER.math_svg(&math, display).map(|m| m.svg))
-        .await
-        .map_err(|e| e.to_string())?;
-    let mut cache = state.math_cache.lock().unwrap();
-    if cache.len() >= MATH_CACHE_LIMIT {
-        cache.clear();
-    }
-    cache.insert(key, result.clone());
-    result
 }
 
 #[tauri::command]
@@ -708,9 +635,6 @@ fn handlers<R: Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + Syn
         write_clipboard_text,
         export_pdf,
         export_docx,
-        export_png,
-        format_citations,
-        render_math,
         render_diagram,
         images_under,
         image_src,
@@ -755,7 +679,6 @@ pub fn run() {
         .plugin(tauri_plugin_window_state::Builder::default().with_filter(|label| label == "main").build())
         .manage(state)
         .setup(|app| {
-            std::thread::spawn(|| LazyLock::force(&COMPILER));
             let dir = data_dir(app.handle());
             if let Some(look) = dir.as_ref().ok().and_then(|d| theme::load(d)) {
                 app.set_theme(Some(look));
