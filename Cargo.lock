@@ -2404,12 +2404,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c9356095b4b41197bba32173600e1582792cda618f65d12f68e2e77d273413c5"
 
 [[package]]
-name = "html-escape"
-version = "0.3.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d45ed4d99334da2a2f221504e8ffc8ad09baf2a452b154465a976bfde697b004"
-
-[[package]]
 name = "html5ever"
 version = "0.39.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3321,7 +3315,7 @@ dependencies = [
  "cfg-if",
  "convert_case 0.11.0",
  "convert_case_extras",
- "html-escape 0.2.15",
+ "html-escape",
  "itertools",
  "leptos_hot_reload",
  "prettyplease",
@@ -4933,6 +4927,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "rinc"
+version = "0.1.0"
+
+[[package]]
 name = "rinee"
 version = "0.1.0"
 dependencies = [
@@ -4957,9 +4955,9 @@ name = "rinee-core"
 version = "0.1.0"
 dependencies = [
  "emojis",
- "html-escape 0.3.1",
  "mermaid-rs-renderer",
  "regex-lite",
+ "rinc",
 ]
 
 [[package]]
@@ -5884,7 +5882,7 @@ dependencies = [
  "either_of",
  "erased",
  "futures",
- "html-escape 0.2.15",
+ "html-escape",
  "indexmap 2.14.2",
  "itertools",
  "js-sys",
