@@ -15,6 +15,7 @@ pub mod html;
 pub mod latex;
 pub mod locale;
 pub mod markdown;
+pub mod math;
 pub mod omml;
 pub mod outline;
 pub mod paste;
@@ -24,7 +25,6 @@ pub mod refs;
 pub mod rin;
 pub mod starters;
 pub mod templates;
-pub mod to_latex;
 pub mod typst;
 
 pub use buffer::{Buffer, EditKind, Selection};

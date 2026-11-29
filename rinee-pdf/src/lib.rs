@@ -144,6 +144,20 @@ impl Compiler {
             }
             false
         };
+        // A formula that doesn't parse would come out as an error message
+        // in the PDF: it stops the export, at its line.
+        let (math_errors, math_warnings): (Vec<_>, Vec<_>) =
+            rinee_core::math::problems(&markdown, &doc).into_iter().partition(|p| p.error);
+        let as_diagnostic = |p: rinee_core::math::Problem| Diagnostic {
+            error: p.error,
+            message: p.message,
+            hints: Vec::new(),
+            line: Some(p.line),
+            snippet: None,
+        };
+        if !math_errors.is_empty() {
+            return Err(math_errors.into_iter().map(as_diagnostic).collect());
+        }
         let source = rinee_core::to_typst_with(&doc, &image_ok);
         let missing = problems.into_inner().into_iter().map(|(url, why)| Diagnostic {
             error: false,
@@ -153,7 +167,16 @@ impl Compiler {
             snippet: Some(url),
         });
         match finish(&source) {
-            Ok(pdf) => Ok(Pdf { warnings: missing.chain(pdf.warnings).map(locate).collect(), ..pdf }),
+            Ok(pdf) => Ok(Pdf {
+                warnings: math_warnings
+                    .into_iter()
+                    .map(as_diagnostic)
+                    .chain(missing)
+                    .chain(pdf.warnings)
+                    .map(locate)
+                    .collect(),
+                ..pdf
+            }),
             Err(errors) => Err(errors.into_iter().map(locate).collect()),
         }
     }
@@ -273,9 +296,11 @@ impl Default for Compiler {
     }
 }
 
-/// Finds where in the Markdown a diagnostic's snippet came from, and adds
-/// a hint when it looks like LaTeX math, which Typst reads differently.
+/// Finds where in the Markdown a diagnostic's snippet came from.
 fn locate_in_markdown(d: &mut Diagnostic, markdown: &str) {
+    if d.line.is_some() {
+        return;
+    }
     let Some(snippet) = d.snippet.as_deref().map(str::trim).filter(|s| !s.is_empty()) else { return };
     // Generated strings are quoted; the Markdown has them bare.
     let bare = snippet.trim_matches('"');
@@ -283,22 +308,6 @@ fn locate_in_markdown(d: &mut Diagnostic, markdown: &str) {
     let unique = |s: &str| (markdown.matches(s).count() == 1).then(|| markdown.find(s)).flatten();
     let Some(at) = unique(snippet).or_else(|| unique(bare)) else { return };
     d.line = Some(markdown[..at].matches('\n').count() + 1);
-    // `\alpha` is an escaped `a` followed by `lpha` in Typst math.
-    if at > 1
-        && markdown[..at - 1].ends_with('\\')
-        && let Some(hint) = latex_hint(&markdown[at - 2..])
-    {
-        d.hints.insert(0, hint);
-    }
-}
-
-/// For math holding a LaTeX command such as `\alpha`, how Typst writes it.
-pub(crate) fn latex_hint(math: &str) -> Option<String> {
-    let start = math.find('\\')?;
-    let word: String = math[start + 1..].chars().take_while(char::is_ascii_alphabetic).collect();
-    (word.len() > 1).then(|| {
-        format!("`\\{word}` is LaTeX; Typst math writes `{word}`. Format › Convert LaTeX Math rewrites the formula.")
-    })
 }
 
 /// The Typst source the PDF of rinee Markdown is made from (without the
@@ -496,13 +505,13 @@ mod tests {
 
     #[test]
     fn word_export_writes_equations() {
-        let md = "Area $pi r^2$, and $frac(a$.\r\n\r\n$$\r\nsum_(i=1)^n i\r\n$$\n";
+        let md = "Area $@pi r^2$, and $@sqrt(a$.\r\n\r\n$$\r\n@sum_@(i=1)^n i\r\n$$\n";
         let d = docx_document(&COMPILER.markdown_to_docx(md, Path::new("/")));
         assert!(d.contains("<m:oMath><m:r><w:rPr>"), "{d}");
         assert!(d.contains("<m:t xml:space=\"preserve\">π</m:t></m:r><m:sSup>"), "{d}");
         assert!(d.contains("<m:oMathPara><m:oMath><m:nary><m:naryPr><m:chr m:val=\"∑\"/>"), "{d}");
-        // A formula Typst can't read stays as written.
-        assert!(d.contains("<w:rStyle w:val=\"MathChar\"/></w:rPr><w:t xml:space=\"preserve\">frac(a</w:t>"), "{d}");
+        // A formula that doesn't parse stays as written.
+        assert!(d.contains("<w:rStyle w:val=\"MathChar\"/></w:rPr><w:t xml:space=\"preserve\">@sqrt(a</w:t>"), "{d}");
     }
 
     #[test]
@@ -721,39 +730,27 @@ mod tests {
     }
 
     #[test]
-    fn converted_latex_is_valid_typst() {
-        use rinee_core::latex::{SYMBOLS, WRAPPERS, to_typst};
-        let mut formulas: Vec<String> = SYMBOLS.iter().map(|(l, _)| format!("\\{l}")).collect();
-        formulas.extend(WRAPPERS.iter().map(|(l, _)| format!("\\{l}{{x}}")));
-        formulas.extend(
-            [
-                r"\frac{a+b}{2} + \sqrt[3]{y} + x^{2n} + e^{-x^2}",
-                r"\int_0^\infty e^{-x} dx = \frac{\sqrt\pi}{2}",
-                r"\sum_{i=1}^{n} i = \frac{n(n+1)}{2}",
-                r"\mathbb{R}^n, \mathrm{d}x, \mathrm{max}, \operatorname{rank}(A), \alpha(x), \sin(x)",
-                r"x \text{ if } x > 0, a/b",
-                r"\left( \frac{a}{b} \right)^2 + \left\{ x \right. + \langle u, v \rangle",
-                r"\begin{pmatrix} a & b \\ c & d \end{pmatrix} \begin{bmatrix} 1 & 0 \end{bmatrix}",
-                r"\begin{Bmatrix} 1 \end{Bmatrix} \begin{vmatrix} 1 \end{vmatrix} \begin{Vmatrix} 1 \end{Vmatrix}",
-                r"\begin{matrix} 1 & 2 \end{matrix} \begin{array}{cc} 1 & 2 \end{array}",
-                r"|x| = \begin{cases} x, & x \ge 0 \\ -x, & \text{otherwise} \end{cases}",
-                r"\begin{aligned} a &= b \\ &= c \end{aligned}",
-                r"a \, b \; c \quad d \qquad e \ f \! g \{ h \} \| i \pmod{n} \% \#",
-                r"\binom{n}{k} \cdot 3.14 \times 12 \ldots \hbar \varnothing",
-            ]
-            .map(str::to_owned),
-        );
-        // Each on its own, so a failure names its formula.
+    fn converted_latex_draws() {
+        // Each command becomes a library name or an ASCII operator, which
+        // `the_whole_library_compiles` draws; these are the structures.
+        let formulas = [
+            r"\frac{a+b}{2} + \sqrt[3]{y} + x^{2n} + e^{-x^2} + f^\prime",
+            r"\int_0^\infty e^{-x} \mathrm{d}x = \frac{\sqrt\pi}{2}",
+            r"\sum_{i=1}^{n} i = \frac{n(n+1)}{2}, \lim_{x \to 0} \frac{\sin x}{x}",
+            r"\mathbb{R}^n, \mathrm{max}, \operatorname{rank}(A), \alpha(x), \sin(x), \vec{v}, \bar z",
+            r"x \text{ if } x > 0, a/b, 3 * 4",
+            r"\left( \frac{a}{b} \right)^2 + \left\{ x \right. + |x| + \|v\| + \lfloor z \rfloor",
+            r"\begin{pmatrix} a & b \\ c & d \end{pmatrix} + \binom{n}{k}",
+            r"|x| = \begin{cases} x, & x \ge 0 \\ -x, & \text{otherwise} \end{cases}",
+            r"\begin{aligned} a &= b \\ &= c \end{aligned}",
+            r"a \, b \; c \quad d \qquad e \ f \! g \{ h \} \pmod{n} \% \#",
+            r"a \cdot 3.14 \times 12 \ldots \hbar \varnothing",
+        ];
         let failed: Vec<String> = formulas
             .iter()
             .filter_map(|f| {
-                let typst = to_typst(f).unwrap_or_else(|e| panic!("{f}: {e:?}"));
-                let md = format!("$$\n{typst}\n$$\n");
-                let problems: Vec<String> = match COMPILER.markdown_to_pdf(&md, &std::env::temp_dir()) {
-                    Ok(pdf) => pdf.warnings.iter().map(ToString::to_string).collect(),
-                    Err(e) => e.iter().map(ToString::to_string).collect(),
-                };
-                (!problems.is_empty()).then(|| format!("{f}  →  {typst}  :  {}", problems.join("; ")))
+                let rin = rinee_core::latex::to_rin(f, true).unwrap_or_else(|e| panic!("{f}: {e:?}"));
+                COMPILER.math_svg(&rin, true).err().map(|e| format!("{f}  →  {rin}  :  {e}"))
             })
             .collect();
         assert!(failed.is_empty(), "\n{}", failed.join("\n"));
@@ -830,16 +827,14 @@ mod tests {
             .err()
             .unwrap();
         let e = &errs[0];
-        assert_eq!(e.line, Some(6), "{e}");
-        assert!(e.hints[0].starts_with("`\\alpha` is LaTeX; Typst math writes `alpha`. Format › Convert"), "{e}");
-        assert!(e.to_string().starts_with("line 6: error: unknown variable: lpha"), "{e}");
+        assert_eq!(e.to_string(), "line 6: error: `\\` escapes ASCII punctuation only; write `@alpha`");
 
         let pdf = COMPILER.markdown_to_pdf("Intro\n\n![x](nope.png)\n", Path::new("/nonexistent-root")).unwrap();
         assert_eq!(pdf.warnings[0].line, Some(3), "{}", pdf.warnings[0]);
 
-        // Text found twice gives no line rather than maybe the wrong one.
-        let errs = COMPILER.markdown_to_pdf("lpha\n\n$\\alpha$\n", Path::new("/nonexistent-root")).err().unwrap();
-        assert_eq!(errs[0].line, None, "{}", errs[0]);
+        // A formula's warnings carry its line too.
+        let pdf = COMPILER.markdown_to_pdf("Intro\n\nSee $@(x)$.\n", Path::new("/nonexistent-root")).unwrap();
+        assert_eq!(pdf.warnings[0].to_string(), "line 3: warning: `@(…)` changes nothing here; write `x`");
     }
 
     #[test]

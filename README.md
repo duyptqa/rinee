@@ -29,7 +29,7 @@ the compiler that reads it.
 | Color | `{red}text{/}` (a CSS color name) or `{#e03e3e}…{/}` (`#rrggbb`, or `#rrggbbaa`) |
 | Background | `{bg:yellow}text{/}` (same color forms) |
 | Code | `` `code` ``; blocks between lines of three or more backticks, the language after the opening ones |
-| Math | `$x^2$` inline (`\$` writes a dollar sign); a block is `$$` on a line, the formula on one line or several, then `$$`, numbered with `$$ {#eq-label}`. Formulas use Typst's math syntax (`alpha`, `frac(a, b)`, not LaTeX's `\alpha`); one that fails is underlined in red and its tooltip says why. **Format › Convert LaTeX Math** rewrites LaTeX formulas as Typst — the selected ones, the one at the caret, or all — including `\frac`, `\sqrt[n]`, `\mathbb`, `\text`, `\left…\right`, matrices, `cases` and `aligned`; commands it doesn't know are left as written and named |
+| Math | `$x^2$` inline (`\$` writes a dollar sign); a block is `$$` on a line, the formula on one line or several, then `$$`, numbered with `$$ {#eq-label}`. Formulas are written in Rin math, which reads the way it looks (`x^2`, `a/b`, `@alpha`, `@sqrt(x)`; the full syntax is in [`rinc/spec/math.md`](rinc/spec/math.md)); one that fails is underlined in red and its tooltip says why. **Format › Convert LaTeX Math** rewrites LaTeX formulas as Rin math — the selected ones, the one at the caret, or all — including `\frac`, `\sqrt[n]`, `\mathbb`, `\text`, `\left…\right`, matrices, `cases` and `aligned`; commands it doesn't know are left as written and named |
 | Labels and references | `{#label}` after a heading, caption or closing `$$`; `@label` to refer to it |
 | Links | `[text](url)` or `[text](url "title")`; `<https://…>` or `<name@example.com>` for an address shown as itself. A bare address is text |
 | Links to headings | `[see the plan](#next-steps)` goes to `## Next steps` (its words, lower case, hyphens for spaces, `-1` for a repeat) or to the heading labelled `{#next-steps}`; ⌘-click follows it, and HTML and PDF exports link to it. Typing `](#` suggests the headings. A link to no heading is underlined in red, so renaming a heading shows the links it breaks |
@@ -80,10 +80,10 @@ Our add-in was {green}**fastest**{/} on 4 of 5 tasks (@tbl-speed).
 : Task time in seconds {#tbl-speed}
 
 ::: theorem Convergence {#thm-conv}
-If $|r| < 1$ then
+If $@abs(r) < 1$ then
 
 $$
-sum_(n=0)^oo r^n = 1 / (1 - r)
+@sum_@(n=0)^@infinity r^n = 1/@(1 - r)
 $$ {#eq-geom}
 :::
 
@@ -111,7 +111,7 @@ By @thm-conv and @eq-geom, the series converges.
 - rinee follows the system's accessibility settings: with **Increase Contrast** on, faint text and lines are drawn stronger, and with **Reduce Motion** on, Focus Mode dims without fading, and in Windows' **High Contrast** themes the picked item, toggles that are on and highlighted text keep showing.  Its own controls are labeled for screen readers, and an image's alt text (`![this text](…)`) is what a screen reader says for it in exported PDF, Word and HTML.
 - Spelling is checked as you type (not in code, math or front matter); **View › Check Spelling** turns it off.
 - **⌥⌘C** (Edit › Copy as Rich Text) copies the selection, or the whole document, as formatted text to paste into an email or a word processor, with the same numbers, citations and code colors as the PDF (a whole-document copy ends with the bibliography). Images come along; math is pasted as its source. **Edit › Copy as HTML Code** copies the same as HTML source, for a website or blog, with images at their own paths.
-- Pasting formatted text, from a web page, an email or Google Docs, turns it into Rin: headings, lists, definition lists, quotes, links, images, tables, code and emphasis (underline, which Rin lacks, becomes plain text, and keys become code). Formulas from Wikipedia, MathJax or KaTeX pages become Typst math, and so does LaTeX in pasted text, such as an AI chat's `\( … \)` and `\[ … \]` (code is left alone). Inside a code block, math or a table it pastes as plain text, and so does code copied from a code editor. Copies from rinee paste back as their Rin source. **⇧⌘V** (Edit › Paste as Plain Text) pastes just the text.
+- Pasting formatted text, from a web page, an email or Google Docs, turns it into Rin: headings, lists, definition lists, quotes, links, images, tables, code and emphasis (underline, which Rin lacks, becomes plain text, and keys become code). Formulas from Wikipedia, MathJax or KaTeX pages become Rin math, and so does LaTeX in pasted text, such as an AI chat's `\( … \)` and `\[ … \]` (code is left alone). Inside a code block, math or a table it pastes as plain text, and so does code copied from a code editor. Copies from rinee paste back as their Rin source. **⇧⌘V** (Edit › Paste as Plain Text) pastes just the text.
 - **File › Export HTML…** saves the document as a single web page, formulas drawn. Image paths are rewritten to point from wherever you save it, and `toc: true` adds a linked table of contents as in the PDF.
 - The **Insert** menu adds tables, math and code blocks, footnotes, callouts and theorem-like environments, with the caret placed inside. **Insert › Document Info** starts the file with a title, author and today's date.
 - Typing a link's address (`[text](`) suggests the documents in this one's folder and below, and an image's (`![alt](`) the pictures there, written as the link needs them.
@@ -126,7 +126,7 @@ By @thm-conv and @eq-geom, the series converges.
 - Code blocks are highlighted for Rust, Python, JavaScript/TypeScript, C-family languages, Go, Java, shell, SQL, R, MATLAB/Octave, Julia, JSON, Mermaid, YAML and TOML, in the editor and in HTML and rich copies.
 - Paste a screenshot, drop image files or use **Insert › Image…** (⇧⌘I) to add figures. They are stored in an `assets` folder next to the document (files already beside it are linked in place). Dropping a Rin or Markdown file opens it.
 - **⌘P** prints the document as its PDF, so the pages match the export.
-- **File › Export Markdown…** saves the document as Markdown other tools read, such as GitHub: highlights, colors, sub- and superscripts become HTML tags, callouts GitHub alerts, theorems numbered quotes, references their text ("Figure 1"), and captions numbered lines; `toc: true` writes a linked contents list after the front matter. Formulas become LaTeX as GitHub reads it (inline as ``$`…`$``, displayed as `math` code blocks, numbered with `\tag`); one using something the conversion doesn't know stays in Typst's syntax.
+- **File › Export Markdown…** saves the document as Markdown other tools read, such as GitHub: highlights, colors, sub- and superscripts become HTML tags, callouts GitHub alerts, theorems numbered quotes, references their text ("Figure 1"), and captions numbered lines; `toc: true` writes a linked contents list after the front matter. Formulas become LaTeX as GitHub reads it (inline as ``$`…`$``, displayed as `math` code blocks, numbered with `\tag`); one with an error stays as written.
 - **File › Export Typst…** saves the Typst source the PDF is made from, to carry on in Typst; save it beside the document so its images and bibliography are found.
 - **⌘⇧E** exports to PDF; **⌘⌥E** exports again to the same file without asking. An image the PDF can't use (missing, not a picture, or on the web) is drawn as a red placeholder naming it, and the export says which.
 - **File › Export Image…** saves the document as one tall PNG, laid out as the PDF is (a page break starts a new stretch).
