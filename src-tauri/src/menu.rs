@@ -201,7 +201,6 @@ pub fn build<R: Runtime>(
     let format = SubmenuBuilder::new(app, "Format")
         .item(&item("bold", "Bold", Some("CmdOrCtrl+B"))?)
         .item(&item("italic", "Italic", Some("CmdOrCtrl+I"))?)
-        .item(&item("underline", "Underline", Some("CmdOrCtrl+U"))?)
         .item(&item("strike", "Strikethrough", Some("CmdOrCtrl+Shift+X"))?)
         .item(&item("highlight", "Highlight", Some("CmdOrCtrl+Shift+H"))?)
         .item(&item("subscript", "Subscript", None)?)
@@ -229,7 +228,7 @@ pub fn build<R: Runtime>(
         .separator()
         .bring_all_to_front()
         .build()?;
-    let help = SubmenuBuilder::new(app, "Help").item(&item("help_guide", "Markdown Guide", None)?).build()?;
+    let help = SubmenuBuilder::new(app, "Help").item(&item("help_guide", "Rin Guide", None)?).build()?;
 
     let insert = |name: &str, text: &str| item(&format!("insert:{name}"), text, None);
     let callouts = SubmenuBuilder::new(app, "Callout")

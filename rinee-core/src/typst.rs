@@ -129,6 +129,12 @@ fn heading_label(at: usize) -> String {
 }
 
 impl<'a> Writer<'a> {
+    /// An image at `url`: a local one by its file's path.
+    fn image(&self, url: &str, alt: &str, attrs: &[(String, String)]) -> String {
+        let path = if url.contains("://") { url.to_owned() } else { crate::rin::local_path(url) };
+        image_call(&path, alt, attrs, (self.image_ok)(&path))
+    }
+
     fn new(doc: &'a Document, image_ok: &'a dyn Fn(&str) -> bool) -> Self {
         let mut w = Self {
             out: String::new(),
@@ -150,9 +156,7 @@ impl<'a> Writer<'a> {
     fn collect(&mut self, blocks: &'a [Block]) {
         for b in blocks {
             match &b.kind {
-                BlockKind::Container { blocks, .. } | BlockKind::Quote(blocks) | BlockKind::Aligned { blocks, .. } => {
-                    self.collect(blocks)
-                }
+                BlockKind::Container { blocks, .. } | BlockKind::Quote(blocks) => self.collect(blocks),
                 BlockKind::List(l) => {
                     for it in &l.items {
                         self.collect(&it.blocks);
@@ -239,10 +243,7 @@ impl<'a> Writer<'a> {
                 self.inlines(inl);
                 self.out.push_str("\n\n");
             }
-            BlockKind::Heading { level, content, label, align } => {
-                if *align != Align::None {
-                    let _ = writeln!(self.out, "#align({})[", align.name());
-                }
+            BlockKind::Heading { level, content, label } => {
                 for _ in 0..*level {
                     self.out.push('=');
                 }
@@ -252,15 +253,12 @@ impl<'a> Writer<'a> {
                     self.label_spots.insert(b.span.start, self.out.len());
                 }
                 self.label(label);
-                if *align != Align::None {
-                    self.out.push_str("\n];");
-                }
                 self.out.push_str("\n\n");
             }
             BlockKind::Figure { image, label } => {
                 let InlineKind::Image { url, alt, attrs, .. } = &image.kind else { return };
                 // Its kind said outright: a placeholder is no image to Typst.
-                let _ = write!(self.out, "#figure({}, kind: image", image_call(url, alt, attrs, (self.image_ok)(url)));
+                let _ = write!(self.out, "#figure({}, kind: image", self.image(url, alt, attrs));
                 if !alt.trim().is_empty() {
                     let _ = write!(self.out, ", caption: [{}]", escape_text(alt, true));
                 }
@@ -292,12 +290,6 @@ impl<'a> Writer<'a> {
                 } else {
                     let _ = write!(self.out, "$ {body} $\n\n");
                 }
-            }
-            BlockKind::Aligned { align: Align::None, blocks } => blocks.iter().for_each(|b| self.block(b)),
-            BlockKind::Aligned { align, blocks } => {
-                let _ = write!(self.out, "#align({})[", align.name());
-                self.blocks_content(blocks);
-                self.out.push_str("];\n\n");
             }
             BlockKind::Quote(blocks) => {
                 self.out.push_str("#quote(block: true)[");
@@ -331,8 +323,6 @@ impl<'a> Writer<'a> {
             BlockKind::ThematicBreak => self.out.push_str("#rinee-rule();\n\n"),
             // Weak: none at the top of a page, as after the contents.
             BlockKind::PageBreak => self.out.push_str("#pagebreak(weak: true)\n\n"),
-            BlockKind::Contents => self.out.push_str("#outline(indent: auto)\n\n"),
-            BlockKind::LinkDef { .. } | BlockKind::Comment => {}
         }
     }
 
@@ -390,14 +380,10 @@ impl<'a> Writer<'a> {
             self.out.push('#');
         }
         let _ = write!(self.out, "table(columns: {cols}, ");
-        if t.headless {
-            // No rule under a first row that is no header.
-            self.out.push_str("stroke: (x, y) => if y == 0 { (top: 0.8pt) }, ");
-        }
         self.out.push_str("align: (");
         for a in &t.aligns {
             self.out.push_str(match a {
-                Align::None | Align::Left => "left, ",
+                Align::None => "left, ",
                 Align::Center => "center, ",
                 Align::Right => "right, ",
             });
@@ -406,7 +392,7 @@ impl<'a> Writer<'a> {
         let mut rows: Vec<&[Cell]> = vec![&t.header];
         rows.extend(t.rows.iter().map(Vec::as_slice));
         for (r, row) in rows.iter().enumerate() {
-            let head = r == 0 && !t.headless;
+            let head = r == 0;
             self.out.push_str(if head { "  table.header(" } else { "  " });
             for (c, cell) in row.iter().enumerate() {
                 if cell.merge != Merge::None {
@@ -528,8 +514,6 @@ impl<'a> Writer<'a> {
                 let at_start = self.at_line_start();
                 self.out.push_str(&escape_text(c.encode_utf8(&mut b), at_start));
             }
-            InlineKind::Emoji(e) => self.out.push_str(e),
-            InlineKind::Comment | InlineKind::Anchor(_) | InlineKind::Tag => {}
             InlineKind::SoftBreak => self.out.push(' '),
             InlineKind::HardBreak => self.out.push_str("#linebreak();"),
             InlineKind::Code { code, .. } => {
@@ -542,8 +526,6 @@ impl<'a> Writer<'a> {
             InlineKind::Strong(c) => self.wrap("#strong[", c),
             InlineKind::Strike(c) => self.wrap("#strike[", c),
             InlineKind::Highlight(c) => self.wrap("#highlight(fill: rgb(\"#fff3a3\"))[", c),
-            InlineKind::Underline(c) => self.wrap("#underline[", c),
-            InlineKind::Kbd(c) => self.wrap("#rinee-kbd[", c),
             InlineKind::Sub(c) => self.wrap("#sub[", c),
             InlineKind::Sup(c) => self.wrap("#super[", c),
             InlineKind::Color { color: col, background, children } => {
@@ -582,14 +564,9 @@ impl<'a> Writer<'a> {
                 self.wrap(&open, children);
             }
             InlineKind::Image { url, alt, attrs, .. } => {
-                let _ = write!(self.out, "#box({});", image_call(url, alt, attrs, (self.image_ok)(url)));
+                let _ = write!(self.out, "#box({});", self.image(url, alt, attrs));
             }
             InlineKind::Ref(label) => self.reference(label),
-            InlineKind::Note { content, .. } => {
-                self.out.push_str("#footnote[");
-                self.inlines(content);
-                self.out.push_str("];");
-            }
             InlineKind::FootnoteRef(id) => {
                 if let Some((&name, &blocks)) = self.footnotes.get_key_value(id.as_str())
                     && !self.open_notes.contains(&name)
@@ -820,15 +797,6 @@ const PREAMBLE: &str = r##"#set par(justify: true, leading: 0.7em, spacing: 1.2e
   block(above: 1.2em, below: 1.2em, image(data, width: calc.min(w, size.width)))
 }))
 
-#let rinee-kbd(body) = box(
-  stroke: 0.5pt + luma(160),
-  radius: 2pt,
-  inset: (x: 3pt),
-  outset: (y: 2.5pt),
-  fill: luma(246),
-  text(size: 0.82em, font: "DejaVu Sans Mono", body),
-)
-
 #let rinee-rule() = align(center, line(length: 30%, stroke: 0.6pt + luma(170)))
 
 // Typst's own bullets, in a box as wide as a task's.
@@ -926,7 +894,7 @@ mod tests {
     #[test]
     fn colors_and_inline_formatting() {
         assert_eq!(
-            body("{red}hot{/} {bg:#ff0}warm{/}"),
+            body("{red}hot{/} {bg:#ffff00}warm{/}"),
             "#text(fill: rgb(\"#ff0000\"))[hot]; #highlight(fill: rgb(\"#ffff00\"), extent: 1pt)[warm];"
         );
         assert_eq!(
@@ -942,7 +910,7 @@ mod tests {
         assert_eq!(body("\\\"so\\' \"curly\""), "\\\"so\\' \"curly\"");
         let t = to_typst(&parse("### Small"));
         assert!(t.contains("#set heading(numbering: (..n) => numbering(\"1.1\", ..n.pos().slice(2)))"), "{t}");
-        assert_eq!(body("Fast^[In *tests*.] code."), "Fast#footnote[In #emph[tests];.]; code.");
+        assert_eq!(body("Fast[^t] code.\n\n[^t]: In *tests*."), "Fast#footnote[In #emph[tests];.]; code.");
     }
 
     #[test]
@@ -974,7 +942,7 @@ mod tests {
 
     #[test]
     fn labeled_equations_are_numbered() {
-        let b = body("$$\nx = 1\n$$ {#eq-x}\n\n$$ y $$");
+        let b = body("$$\nx = 1\n$$ {#eq-x}\n\n$$\ny\n$$");
         assert!(b.contains("#[#set math.equation(numbering: \"(1)\")\n$ x = 1 $ <eq-x>]"));
         assert!(b.ends_with("$ y $"));
     }
@@ -984,13 +952,6 @@ mod tests {
         let b = body("| A | B |\n|---|--:|\n| {bg:#d4f7d4}1{/} | < |\n| ^ | 2 |\n: Cap {#tbl-x}");
         assert!(b.starts_with("#figure(\n  table(columns: 2, align: (left, right, ),"));
         assert!(b.contains("table.header([#strong[A];], [#strong[B];], ),"));
-        // An HTML table with no <th>: no header, nor rule under its first row.
-        let grid = body("<table><tr><td>a</td><td>b</td></tr><tr><td>c</td><td>d</td></tr></table>");
-        assert!(
-            grid.contains("stroke: (x, y) => if y == 0 { (top: 0.8pt) }, ") && !grid.contains("table.header"),
-            "{grid}"
-        );
-        assert!(grid.contains("  [a], [b], \n"), "{grid}");
         assert!(b.contains("table.cell(colspan: 2, rowspan: 2, fill: rgb(\"#d4f7d4\"))[1], "));
         assert!(b.contains("caption: [Cap]"));
         let dark = body("| A |\n|---|\n| {bg:navy}n{/} |");
@@ -1011,9 +972,6 @@ mod tests {
 
     #[test]
     fn lists_use_functions() {
-        assert_eq!(body("<p align=\"right\">*Me*</p>"), "#align(right)[#emph[Me];];");
-        assert_eq!(body("<div>\n\n*Me*\n\n</div>"), "#emph[Me];");
-        assert_eq!(body("<h1 align=\"center\">App</h1>"), "#align(center)[\n= App\n];");
         assert_eq!(
             body("- a\n- [x] b\n  - c\n  - [ ] d"),
             "#list(tight: true, marker: [], [#rinee-bullet(0); a], [#rinee-task(true); b\n\n#list(tight: true, \
@@ -1038,16 +996,8 @@ mod tests {
         assert!(t.contains("#set document(title: \"Bench\", author: \"Me\")"));
         assert!(t.contains("#rinee-title([Bench], none, [Me], none, none, [Abstract]);"));
         assert!(t.contains("#rinee-toc();"));
-        let t = to_typst(&parse("# A\n\n[TOC]\n\nText"));
-        assert!(t.contains("#outline(indent: auto)\n\n") && !t.contains("TOC"), "{t}");
         let t = to_typst(&parse("```mermaid\nflowchart LR\n  A --> B\n```\n\n```mermaid\nnot one\n```"));
         assert!(t.contains("#rinee-diagram(bytes(\"<svg") && t.contains("#raw(\"not one\""), "{t}");
-        let t = to_typst(&parse("A\n\n<!-- secret -->\n\nB <!-- secret --> C"));
-        assert!(!t.contains("secret"), "{t}");
-        let t = to_typst(&parse("<u>Under</u> <kbd>S</kbd>"));
-        assert!(t.contains("#underline[Under]") && t.contains("#rinee-kbd[S]"), "{t}");
-        let t = to_typst(&parse("Shipped :tada:"));
-        assert!(t.contains("Shipped 🎉") && !t.contains(":tada:"), "{t}");
         let t = to_typst(&parse("---\nabstract: We *test* it.\nlang: de\n---\nx"));
         assert!(t.contains("#rinee-title(none, none, none, none, [We \\*test\\* it.], [Zusammenfassung]);"), "{t}");
     }
@@ -1072,6 +1022,9 @@ mod tests {
         let t = to_typst_with(&parse("![A \"bar\" chart](c.png){width=50%}\n\nLogo ![ ](l.png)"), &|_| true);
         assert!(t.contains("image(\"c.png\", width: 50%, alt: \"A \\\"bar\\\" chart\")"), "{t}");
         assert!(t.contains("#box(image(\"l.png\"));"), "{t}");
+        // A local image by its file's path; a web address as it is.
+        let t = to_typst_with(&parse("![](my%20p.png) ![](https://x.org/a%20b.png)"), &|_| true);
+        assert!(t.contains("image(\"my p.png\")") && t.contains("image(\"https://x.org/a%20b.png\")"), "{t}");
     }
 
     #[test]

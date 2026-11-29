@@ -99,7 +99,6 @@ pub enum TableOp {
 pub enum Format {
     Bold,
     Italic,
-    Underline,
     Strike,
     Highlight,
     Subscript,
@@ -130,8 +129,6 @@ pub struct Editor {
     numbering: refs::Numbering,
     /// The names `#anchor` links can use.
     anchors: std::collections::HashSet<String>,
-    /// The link definitions, `[label]: url`, which reference links anywhere follow.
-    link_defs: Vec<(String, String)>,
     /// The section last reported to the status listener.
     section: std::cell::Cell<Option<usize>>,
     /// The selected word count last reported to the status listener.
@@ -206,7 +203,6 @@ impl Editor {
                 piece_cache: HashMap::new(),
                 numbering: refs::Numbering::default(),
                 anchors: Default::default(),
-                link_defs: Vec::new(),
                 section: Default::default(),
                 selected_words: Default::default(),
                 completion: None,
@@ -247,9 +243,7 @@ impl Editor {
         if paths.is_empty() {
             return;
         }
-        let link = |p: &String| {
-            if p.contains([' ', '(', ')', '<', '>']) { format!("![](<{p}>)") } else { format!("![]({p})") }
-        };
+        let link = |p: &String| format!("![]({})", rinee_core::rin::address(p));
         let text = paths.iter().map(link).collect::<Vec<_>>().join("\n\n");
         self.parse();
         edit::insert_block(&mut self.buf, &self.doc, &text);
@@ -373,7 +367,6 @@ impl Editor {
         match f {
             Format::Bold => edit::toggle_wrap(&mut self.buf, "**", "**"),
             Format::Italic => edit::toggle_wrap(&mut self.buf, "*", "*"),
-            Format::Underline => edit::toggle_wrap(&mut self.buf, "<u>", "</u>"),
             Format::Strike => edit::toggle_wrap(&mut self.buf, "~~", "~~"),
             Format::Highlight => edit::toggle_wrap(&mut self.buf, "==", "=="),
             Format::Subscript => edit::toggle_wrap(&mut self.buf, "~", "~"),
@@ -764,7 +757,7 @@ impl Editor {
                 self.piece_cache.clear();
             } else if numbering.footnotes != self.numbering.footnotes {
                 // Only a note's text changed: redraw what refers to notes.
-                self.piece_cache.retain(|k, _| !k.1.contains("[^") && !k.1.contains("^["));
+                self.piece_cache.retain(|k, _| !k.1.contains("[^"));
             }
             self.numbering = numbering;
             let anchors = outline::anchors(&self.doc);
@@ -772,17 +765,6 @@ impl Editor {
             if anchors != self.anchors {
                 self.piece_cache.clear();
                 self.anchors = anchors;
-            }
-            let link_defs: Vec<(String, String)> = (self.doc.blocks.iter())
-                .filter_map(|b| match &b.kind {
-                    rinee_core::ast::BlockKind::LinkDef { label, url } => Some((label.clone(), url.clone())),
-                    _ => None,
-                })
-                .collect();
-            // A definition changed anywhere changes what links elsewhere are.
-            if link_defs != self.link_defs {
-                self.piece_cache.clear();
-                self.link_defs = link_defs;
             }
         }
     }
@@ -818,14 +800,6 @@ impl Editor {
             let numbers: Vec<String> =
                 self.numbering.blocks.range(piece.span.clone()).map(|(_, n)| n.clone()).collect();
             let key = (kind, text[piece.span.clone()].to_owned(), html::selection_key(piece, &sel), numbers);
-            // A table of contents shows headings from anywhere: drawn anew.
-            let contents = matches!(piece.kind, html::PieceKind::Block(i)
-                if matches!(self.doc.blocks[i].kind, rinee_core::ast::BlockKind::Contents));
-            if contents {
-                let html = html::render_piece(text, &self.doc, piece, sel.clone(), &lookup);
-                new_view.push(ViewBlock { span: piece.span.clone(), html });
-                continue;
-            }
             let html = match self.piece_cache.remove(&key) {
                 Some(h) => h,
                 None => html::render_piece(text, &self.doc, piece, sel.clone(), &lookup),
@@ -1309,7 +1283,6 @@ impl Editor {
             "formatStrikeThrough" => edit::toggle_wrap(&mut self.buf, "~~", "~~"),
             // From the system's Font menu (the right click's, too), as
             // Format's own items write them.
-            "formatUnderline" => edit::toggle_wrap(&mut self.buf, "<u>", "</u>"),
             "formatSubscript" => edit::toggle_wrap(&mut self.buf, "~", "~"),
             "formatSuperscript" => edit::toggle_wrap(&mut self.buf, "^", "^"),
             _ => return,
@@ -1424,10 +1397,6 @@ impl Editor {
                 self.format(Format::Italic);
                 true
             }
-            ("u", false) => {
-                self.format(Format::Underline);
-                true
-            }
             ("e", false) => {
                 self.format(Format::Code);
                 true
@@ -1483,20 +1452,6 @@ impl Editor {
 
     fn on_click(&mut self, e: &MouseEvent) {
         let Some(target) = e.target().and_then(|t| t.dyn_into::<Element>().ok()) else { return };
-        // A table of contents' entry goes to its heading.
-        if let Some(k) = target.closest(".toc-item").ok().flatten().and_then(|i| i.get_attribute("data-toc"))
-            && let Ok(k) = k.parse::<usize>()
-        {
-            self.parse();
-            let start = (self.doc.blocks.iter())
-                .filter(|b| matches!(b.kind, rinee_core::ast::BlockKind::Heading { .. }))
-                .nth(k)
-                .map(|b| b.span.start);
-            if let Some(start) = start {
-                self.go_to(start + heading_marks(&self.buf.text()[start..]));
-            }
-            return;
-        }
         // Cmd/Ctrl+click follows links.
         if (e.meta_key() || e.ctrl_key())
             && let Some(link) = target.closest("[data-href]").ok().flatten()

@@ -1,7 +1,7 @@
-//! rinee-core: the document model, parser, editing engine and Typst export.
+//! rinee-core: the document model, editing engine and Typst export. Documents
+//! are written in Rin, which rinc parses.
 
 pub mod ast;
-pub mod block;
 pub mod buffer;
 pub mod color;
 pub mod diagram;
@@ -12,7 +12,6 @@ pub mod export;
 pub mod find;
 pub mod highlight;
 pub mod html;
-pub mod inline;
 pub mod latex;
 pub mod locale;
 pub mod markdown;
@@ -22,17 +21,18 @@ pub mod paste;
 pub mod quick_open;
 pub mod quotes;
 pub mod refs;
+pub mod rin;
 pub mod starters;
 pub mod templates;
 pub mod to_latex;
 pub mod typst;
 
-pub use block::parse;
 pub use buffer::{Buffer, EditKind, Selection};
 pub use color::Color;
+pub use rin::parse;
 pub use typst::{to_typst, to_typst_with};
 
-/// A document showing rinee's Markdown, for the Help menu.
+/// A document showing Rin, for the Help menu.
 pub const GUIDE: &str = include_str!("guide.md");
 
 #[cfg(test)]
@@ -51,9 +51,7 @@ mod guide_tests {
         for b in blocks {
             match &b.kind {
                 BlockKind::Paragraph(i) | BlockKind::Heading { content: i, .. } => inl(i, out),
-                BlockKind::Quote(bs)
-                | BlockKind::FootnoteDef { blocks: bs, .. }
-                | BlockKind::Aligned { blocks: bs, .. } => refs(bs, out),
+                BlockKind::Quote(bs) | BlockKind::FootnoteDef { blocks: bs, .. } => refs(bs, out),
                 BlockKind::Container { title, blocks, .. } => {
                     inl(title, out);
                     refs(blocks, out);

@@ -242,8 +242,6 @@ font:17px/1.6 'Iowan Old Style',Charter,Georgia,serif;color:#24292f}\
 .abstract{margin:1.5em 2em;font-size:.95em}.abstract-name{font-weight:bold;text-align:center;margin-bottom:.3em}\
 code,pre{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:.88em}\
 .diagram{text-align:center;margin:1em 0}.diagram svg{max-width:100%;height:auto}\
-kbd{font:.8em ui-monospace,Menlo,Consolas,monospace;padding:.1em .4em;border:1px solid #d0d7de;\
-border-bottom-width:2px;border-radius:4px;background:#f6f8fa;color:#24292f}\
 img{max-width:100%}";
 
 struct Writer<'a> {
@@ -270,9 +268,7 @@ fn collect_footnotes(blocks: &[Block], defs: &mut HashMap<String, Vec<Block>>) {
             BlockKind::FootnoteDef { id, blocks } => {
                 defs.entry(id.clone()).or_insert_with(|| blocks.clone());
             }
-            BlockKind::Quote(inner)
-            | BlockKind::Container { blocks: inner, .. }
-            | BlockKind::Aligned { blocks: inner, .. } => collect_footnotes(inner, defs),
+            BlockKind::Quote(inner) | BlockKind::Container { blocks: inner, .. } => collect_footnotes(inner, defs),
             BlockKind::List(l) => l.items.iter().for_each(|i| collect_footnotes(&i.blocks, defs)),
             BlockKind::DefList(items) => {
                 items.iter().flat_map(crate::ast::DefItem::parts).for_each(|bs| collect_footnotes(bs, defs))
@@ -325,17 +321,13 @@ impl Writer<'_> {
                 self.out.push('\n');
             }
             BlockKind::Paragraph(inl) => self.wrap("p", "", inl),
-            BlockKind::Heading { level, content, label, align } => {
+            BlockKind::Heading { level, content, label } => {
                 let level = (*level).clamp(1, 6);
                 let id = match self.heading_id(b, label) {
                     Some(id) => format!(" id=\"{}\"", escape(&id)),
                     None => String::new(),
                 };
-                let style = match align {
-                    crate::ast::Align::None => String::new(),
-                    a => format!(" style=\"text-align:{}\"", a.name()),
-                };
-                let _ = write!(self.out, "<h{level}{id}{style}>");
+                let _ = write!(self.out, "<h{level}{id}>");
                 if let Some(n) = &num {
                     let _ = write!(self.out, "{} ", escape(n));
                 }
@@ -377,12 +369,6 @@ impl Writer<'_> {
                 let n = num.map(|n| format!(" <span>{}</span>", escape(&n))).unwrap_or_default();
                 let body = self.res.math(math, true).unwrap_or_else(|| format!("<code>{}</code>", escape(math.trim())));
                 let _ = writeln!(self.out, "<p{id} class=\"math\" style=\"text-align:center\">{body}{n}</p>");
-            }
-            BlockKind::Aligned { align: crate::ast::Align::None, blocks } => self.blocks(blocks),
-            BlockKind::Aligned { align, blocks } => {
-                let _ = writeln!(self.out, "<div style=\"text-align:{}\">", align.name());
-                self.blocks(blocks);
-                self.out.push_str("</div>\n");
             }
             BlockKind::Quote(inner) => {
                 self.out.push_str(
@@ -442,11 +428,6 @@ impl Writer<'_> {
             BlockKind::FootnoteDef { .. } => {}
             BlockKind::ThematicBreak => self.out.push_str("<hr>\n"),
             BlockKind::PageBreak => self.out.push_str("<div style=\"break-after:page\"></div>\n"),
-            BlockKind::Contents => {
-                let doc = self.doc;
-                self.toc(&doc.blocks, crate::locale::of(doc).outline);
-            }
-            BlockKind::LinkDef { .. } | BlockKind::Comment => {}
         }
     }
 
@@ -513,7 +494,6 @@ impl Writer<'_> {
         }
         let cell = |w: &mut Self, tag: &str, align: crate::ast::Align, content: &[Inline], spans: (usize, usize)| {
             let align = match align {
-                crate::ast::Align::Left => "text-align:left;",
                 crate::ast::Align::Center => "text-align:center;",
                 crate::ast::Align::Right => "text-align:right;",
                 crate::ast::Align::None => "",
@@ -532,12 +512,8 @@ impl Writer<'_> {
         let mut rows: Vec<&[Cell]> = vec![&t.header];
         rows.extend(t.rows.iter().map(Vec::as_slice));
         for (r, row) in rows.iter().enumerate() {
-            let head = r == 0 && !t.headless;
-            self.out.push_str(match (r, head) {
-                (0, true) => "<thead><tr>",
-                (0, false) => "<tbody>\n<tr>",
-                _ => "<tr>",
-            });
+            let head = r == 0;
+            self.out.push_str(if head { "<thead><tr>" } else { "<tr>" });
             for (c, d) in row.iter().enumerate() {
                 // Merged cells: the one they join spans them.
                 if d.merge != Merge::None {
@@ -625,10 +601,7 @@ impl Writer<'_> {
 
     fn inline(&mut self, i: &Inline) {
         // Formulas, pictures and notes stand as objects before what follows.
-        if matches!(
-            i.kind,
-            InlineKind::Math { .. } | InlineKind::Image { .. } | InlineKind::Note { .. } | InlineKind::FootnoteRef(_)
-        ) {
+        if matches!(i.kind, InlineKind::Math { .. } | InlineKind::Image { .. } | InlineKind::FootnoteRef(_)) {
             self.quoter.skip(Some('\u{FFFC}'));
         }
         match &i.kind {
@@ -641,11 +614,6 @@ impl Writer<'_> {
                 self.quoter.skip(Some(*c));
                 self.out.push_str(&escape(&c.to_string()));
             }
-            InlineKind::Emoji(e) => {
-                self.quoter.skip(e.chars().next_back());
-                self.out.push_str(e);
-            }
-            InlineKind::Comment | InlineKind::Anchor(_) | InlineKind::Tag => {}
             InlineKind::SoftBreak => {
                 self.quoter.skip(Some(' '));
                 self.out.push('\n');
@@ -668,8 +636,6 @@ impl Writer<'_> {
             InlineKind::Strong(c) => self.element("strong", "", c),
             InlineKind::Strike(c) => self.element("s", "", c),
             InlineKind::Highlight(c) => self.element("mark", "", c),
-            InlineKind::Underline(c) => self.element("u", "", c),
-            InlineKind::Kbd(c) => self.element("kbd", "", c),
             InlineKind::Sub(c) => self.element("sub", "", c),
             InlineKind::Sup(c) => self.element("sup", "", c),
             InlineKind::Color { color, background, children } => {
@@ -709,11 +675,7 @@ impl Writer<'_> {
                     }
                 },
             },
-            InlineKind::FootnoteRef(id) | InlineKind::Note { id, .. } => {
-                if let InlineKind::Note { content, .. } = &i.kind {
-                    let note = Block { kind: BlockKind::Paragraph(content.clone()), span: i.span.clone() };
-                    self.defs.entry(id.clone()).or_insert_with(|| vec![note]);
-                }
+            InlineKind::FootnoteRef(id) => {
                 // The first reference is where the note's ↩ leads back to.
                 let (n, back) = match self.footnotes.iter().position(|f| f == id) {
                     Some(n) => (n + 1, String::new()),
@@ -771,9 +733,9 @@ mod tests {
             html("He said \"it's *fine*\" and `'x'`, \\\"so\\\"."),
             "<p>He said “it’s <em>fine</em>” and <code>'x'</code>, &quot;so&quot;.</p>\n"
         );
-        let out = html("Fast^[In *tests*.] code.");
-        assert!(out.starts_with("<p>Fast<sup id=\"fnref-^1\"><a href=\"#fn-^1\">1</a></sup> code.</p>"), "{out}");
-        assert!(out.contains("<li id=\"fn-^1\">In <em>tests</em>."), "{out}");
+        let out = html("Fast[^t] code.\n\n[^t]: In *tests*.");
+        assert!(out.starts_with("<p>Fast<sup id=\"fnref-t\"><a href=\"#fn-t\">1</a></sup> code.</p>"), "{out}");
+        assert!(out.contains("<li id=\"fn-t\">In <em>tests</em>."), "{out}");
     }
 
     #[test]
@@ -791,20 +753,8 @@ mod tests {
 
     #[test]
     fn lists_callouts_and_footnotes() {
-        let head = html("<h1 align=\"center\">App</h1>");
-        assert!(head.contains("<h1 id=\"app\" style=\"text-align:center\">1 App</h1>"), "{head}");
-        assert!(html("<p>Plain</p>").starts_with("<p>Plain</p>"), "{}", html("<p>Plain</p>"));
-        // A bare width is pixels, as in an <img> tag; a bad one is left out.
-        let sized =
-            html("a <img src=\"x.png\" width=\"40\"> b ![c](y.png){width=50%} <img src=\"z.png\" width=\"big\">");
-        assert!(sized.contains("<img src=\"x.png\" alt=\"\" style=\"width:40px\">"), "{sized}");
+        let sized = html("a ![c](y.png){width=50%} b");
         assert!(sized.contains("style=\"width:50%\""), "{sized}");
-        assert!(sized.contains("<img src=\"z.png\" alt=\"\">"), "{sized}");
-        let centered = html("<p align=\"center\">\n  <b>Hi</b>\n</p>");
-        assert!(
-            centered.contains("<div style=\"text-align:center\">\n<p><strong>Hi</strong></p>\n</div>"),
-            "{centered}"
-        );
         let out = html("- [x] done\n- two\n\n::: tip Ship it\nNow[^a].\n:::\n\n[^a]: Really.\n");
         assert!(
             out.contains(
@@ -832,7 +782,7 @@ mod tests {
 
     #[test]
     fn code_and_math_are_escaped() {
-        let out = html("```rust\nlet a = b < c;\n```\n\n$$ x < y $$ {#eq-1}");
+        let out = html("```rust\nlet a = b < c;\n```\n\n$$\nx < y\n$$ {#eq-1}");
         assert!(
             out.contains("<code class=\"language-rust\"><span style=\"color:#a626a4\">let</span> a = b &lt; c;</code>"),
             "{out}"
@@ -874,7 +824,7 @@ mod tests {
             }
         }
         let page = to_html_page(
-            &parse("A $x$ and $y$ ![](a.png).\n\n$$ x $$\n\n```mermaid\nA\n```\n\n```mermaid\nB\n```"),
+            &parse("A $x$ and $y$ ![](a.png).\n\n$$\nx\n$$\n\n```mermaid\nA\n```\n\n```mermaid\nB\n```"),
             &Svg,
         );
         assert!(page.contains("<div class=\"diagram\"><svg m/></div>"), "{page}");
@@ -900,23 +850,7 @@ mod tests {
     }
 
     #[test]
-    fn emoji_shortcodes_become_emoji() {
-        let page = to_html_page(&parse("Shipped :tada:"), &Plain);
-        assert!(page.contains("<p>Shipped 🎉</p>"), "{page}");
-        let page = to_html_page(&parse("<b>Bold</b> H<sub>2</sub>O"), &Plain);
-        assert!(page.contains("<p><strong>Bold</strong> H<sub>2</sub>O</p>"), "{page}");
-        let page = to_html_page(&parse("A\n\n<!-- secret\nnote -->\n\nB"), &Plain);
-        assert!(!page.contains("secret") && page.contains("<p>A</p>\n<p>B</p>"), "{page}");
-        let page = to_html_page(&parse("A <!-- secret --> B"), &Plain);
-        assert!(page.contains("<p>A B</p>"), "{page}");
-        let page = to_html_page(&parse("<u>Under</u> <kbd>S</kbd>"), &Plain);
-        assert!(page.contains("<p><u>Under</u> <kbd>S</kbd></p>") && page.contains("kbd{"), "{page}");
-    }
-
-    #[test]
     fn tables_keep_merged_cells() {
-        let grid = html("<table><tr><td>a</td></tr><tr><td>b</td></tr></table>");
-        assert!(!grid.contains("<th") && grid.contains("<tbody>\n<tr><td"), "{grid}");
         let out = html("| A | B | C |\n|---|:-:|---|\n| 1 | < | 2 |\n| 3 | 4 | ^ |\n");
         let cell = "border:1px solid #d0d7de;padding:4px 10px\"";
         assert!(
@@ -933,14 +867,6 @@ mod tests {
             out.contains(&format!("<tr><td style=\"{cell}>3</td><td style=\"text-align:center;{cell}>4</td></tr>")),
             "{out}"
         );
-    }
-
-    #[test]
-    fn toc_lines_become_tables_of_contents() {
-        let page = to_html_page(&parse("# Intro\n\n[TOC]\n\n## Scope"), &Plain);
-        let toc = page.find("<nav class=\"toc\">").expect(&page);
-        assert!(page.find("<h1").unwrap() < toc && toc < page.find("<h2").unwrap(), "{page}");
-        assert!(page.contains("<a href=\"#scope\">1.1 Scope</a>") && !page.contains("[TOC]"), "{page}");
     }
 
     #[test]
@@ -979,7 +905,7 @@ mod tests {
 
     #[test]
     fn link_titles_are_tooltips() {
-        let html = to_html(&parse("[a](u \"Say \\\"hi\\\"\") and [b][r]\n\n[r]: v 'Ref <title>'\n"));
+        let html = to_html(&parse("[a](u \"Say \\\"hi\\\"\") and [b](v \"Ref <title>\")\n"));
         assert!(html.contains("<a href=\"u\" title=\"Say &quot;hi&quot;\">a</a>"), "{html}");
         assert!(html.contains("<a href=\"v\" title=\"Ref &lt;title&gt;\">b</a>"), "{html}");
         let html = to_html(&parse("![P](p.png \"A & pic\")"));
@@ -989,11 +915,11 @@ mod tests {
     #[test]
     fn links_that_run_script_are_text() {
         let html = to_html(&parse(
-            "[a](javascript:alert(1)) [c](<java\tscript:x>) [d](VBScript:x) [e](data:text/html,x) \
-             <a href=\"javascript:y\">f</a> [g](https://ok.io)\n\n\
+            "[a](javascript:alert(1)) [c](JavaScript:x) [d](VBScript:x) [e](data:text/html,x) \
+             [g](https://ok.io)\n\n\
              Pics ![p](javascript:z) and ![q](data:image/png;base64,AA).",
         ));
-        assert!(html.contains("<p>a c d e f <a href=\"https://ok.io\">g</a></p>"), "{html}");
+        assert!(html.contains("<p>a c d e <a href=\"https://ok.io\">g</a></p>"), "{html}");
         assert!(
             html.contains("Pics <img src=\"\" alt=\"p\"> and <img src=\"data:image/png;base64,AA\" alt=\"q\">"),
             "{html}"
@@ -1002,9 +928,7 @@ mod tests {
 
     #[test]
     fn details_stay_folded() {
-        let html = to_html(&parse(
-            "<details>\n<summary>How to *install*</summary>\n\nRun it.\n</details>\n\n<details>\nX\n</details>",
-        ));
+        let html = to_html(&parse("::: details How to *install*\nRun it.\n:::\n\n::: details\nX\n:::"));
         assert!(
             html.contains("<details><summary>How to <em>install</em></summary>\n<p>Run it.</p>\n</details>"),
             "{html}"

@@ -22,9 +22,9 @@ pub fn newline(buf: &mut Buffer, doc: &Document, soft: bool) {
         format!("\n{indent}")
     } else if ctx == Some(Ctx::Table) {
         let trimmed = line.trim();
-        // A cell can't hold a newline: Shift+Enter breaks its line with `<br>`.
+        // A cell can't hold a line break, so Shift+Enter in a row does
+        // nothing.
         if soft && trimmed.starts_with('|') {
-            buf.replace(sel.range(), "<br>", EditKind::Other);
             return;
         }
         // Enter anywhere in a row adds a row below it rather than
@@ -197,74 +197,12 @@ pub fn link(buf: &mut Buffer) {
     buf.replace_with_selection(r, &replacement, Selection::caret(caret), EditKind::Other);
 }
 
-/// `<h1 …>…</h1>` to `<h6>` filling `line`: its level, and where its
-/// text starts and ends.
-fn html_heading(line: &str) -> Option<(u8, usize, usize)> {
-    let b = line.as_bytes();
-    if b.len() < 4 || b[0] != b'<' || !b[1].eq_ignore_ascii_case(&b'h') || !(b'1'..=b'6').contains(&b[2]) {
-        return None;
-    }
-    if !(b[3] == b'>' || b[3].is_ascii_whitespace()) {
-        return None;
-    }
-    let level = b[2] - b'0';
-    let open = line.find('>')? + 1;
-    let t = line.trim_end();
-    let close = format!("</h{level}>");
-    let ends =
-        t.len() >= open + close.len() && t.as_bytes()[t.len() - close.len()..].eq_ignore_ascii_case(close.as_bytes());
-    ends.then_some((level, open, t.len() - close.len()))
-}
-
 /// Makes the caret's line a heading of `level` (0 for a paragraph).
 pub fn set_heading(buf: &mut Buffer, level: u8) {
     let sel = buf.selection();
     let src = buf.text();
     let ls = line_start(src, sel.head);
     let line = &src[ls..line_end(src, sel.head)];
-    if let Some((_, open, close)) = html_heading(line) {
-        // Its tags renamed, their attributes kept; an aligned one made a
-        // paragraph stays aligned.
-        let attrs = &line[3..open - 1];
-        let (new_open, new_close) = match level.min(6) {
-            0 if attrs.trim().is_empty() => (String::new(), String::new()),
-            0 => (format!("<p{attrs}>"), "</p>".to_owned()),
-            n => (format!("<h{n}{attrs}>"), format!("</h{n}>")),
-        };
-        let text = &line[open..close];
-        let end = line.trim_end().len();
-        let replacement = format!("{new_open}{text}{new_close}");
-        let shift = |p: usize| ls + new_open.len() + (p - ls).clamp(open, close) - open;
-        let new_sel = Selection::new(shift(sel.anchor.max(ls)), shift(sel.head));
-        buf.replace_with_selection(ls..ls + end, &replacement, new_sel, EditKind::Other);
-        return;
-    }
-    if let Some((span, _)) = setext_heading_at(src, sel.head) {
-        // Underlined: its text, on one line, gets the `#`s instead.
-        let under = span.start + src[span.clone()].rfind('\n').unwrap_or(0);
-        // Later lines lose the quote or list indentation the underline has.
-        let underline = &src[under + 1..span.end];
-        let inset = &underline[..underline.find(['=', '-']).unwrap_or(0)];
-        let text = src[span.start..under]
-            .lines()
-            .enumerate()
-            .map(
-                |(i, l)| {
-                    if i == 0 { l } else { l.strip_prefix(inset).or(l.strip_prefix(inset.trim_end())).unwrap_or(l) }
-                },
-            )
-            .map(str::trim)
-            .collect::<Vec<_>>()
-            .join(" ");
-        let prefix = if level == 0 { String::new() } else { format!("{} ", "#".repeat(level.min(6) as usize)) };
-        let first_line = src[span.start..].find('\n').map_or(span.end, |n| span.start + n);
-        // From the text's start, past the line's indentation.
-        let lead = src[span.start..first_line].len() - src[span.start..first_line].trim_start().len();
-        let at = if sel.head <= first_line { sel.head.saturating_sub(span.start + lead) } else { text.len() };
-        let caret = span.start + prefix.len() + at.min(text.len());
-        buf.replace_with_selection(span, &format!("{prefix}{text}"), Selection::caret(caret), EditKind::Other);
-        return;
-    }
     let hashes = line.bytes().take_while(|&c| c == b'#').count();
     let old_prefix = if (1..=6).contains(&hashes) && line[hashes..].starts_with(' ') {
         hashes + 1
@@ -280,27 +218,6 @@ pub fn set_heading(buf: &mut Buffer, level: u8) {
     buf.replace_with_selection(ls..ls + old_prefix, &new_prefix, new_sel, EditKind::Other);
 }
 
-/// The setext heading (text underlined with `===` or `---`) holding
-/// `caret`, if any: its span, underline included, and level.
-fn setext_heading_at(src: &str, caret: usize) -> Option<(Range<usize>, u8)> {
-    fn find(blocks: &[Block], src: &str, caret: usize) -> Option<(Range<usize>, u8)> {
-        blocks.iter().filter(|b| b.span.start <= caret && caret <= b.span.end).find_map(|b| match &b.kind {
-            BlockKind::Heading { level, .. }
-                if src[b.span.clone()].contains('\n') && !src[b.span.clone()].starts_with(['#', '<']) =>
-            {
-                Some((b.span.clone(), *level))
-            }
-            BlockKind::Quote(bs)
-            | BlockKind::FootnoteDef { blocks: bs, .. }
-            | BlockKind::Aligned { blocks: bs, .. }
-            | BlockKind::Container { blocks: bs, .. } => find(bs, src, caret),
-            BlockKind::List(l) => l.items.iter().find_map(|it| find(&it.blocks, src, caret)),
-            _ => None,
-        })
-    }
-    find(&crate::parse(src).blocks, src, caret)
-}
-
 /// Raises (`up`) or lowers the caret line one step on the ladder
 /// paragraph, Heading 6, …, Heading 1: Paragraph › Increase and Decrease
 /// Heading Level. Heading 1 can't go higher, nor a paragraph lower.
@@ -309,12 +226,10 @@ pub fn shift_heading(buf: &mut Buffer, up: bool) {
     let caret = buf.selection().head;
     let line = &src[line_start(src, caret)..line_end(src, caret)];
     let hashes = line.bytes().take_while(|&c| c == b'#').count();
-    let level = if let Some((_, level)) = setext_heading_at(src, caret) {
-        level
-    } else if (1..=6).contains(&hashes) && (line.len() == hashes || line[hashes..].starts_with(' ')) {
+    let level = if (1..=6).contains(&hashes) && (line.len() == hashes || line[hashes..].starts_with(' ')) {
         hashes as u8
     } else {
-        html_heading(line).map_or(0, |(level, ..)| level)
+        0
     };
     let to = match (level, up) {
         (1, true) | (0, false) => return,
@@ -351,8 +266,6 @@ pub fn clear_formatting(buf: &mut Buffer, doc: &Document) {
                 | InlineKind::Strong(c)
                 | InlineKind::Strike(c)
                 | InlineKind::Highlight(c)
-                | InlineKind::Underline(c)
-                | InlineKind::Kbd(c)
                 | InlineKind::Sub(c)
                 | InlineKind::Sup(c)
                 | InlineKind::Color { children: c, .. } => {
@@ -366,7 +279,6 @@ pub fn clear_formatting(buf: &mut Buffer, doc: &Document) {
                     visit(c, r, cuts);
                 }
                 InlineKind::Link { children, .. } => visit(children, r, cuts),
-                InlineKind::Note { content, .. } => visit(content, r, cuts),
                 _ => {}
             }
         }
@@ -683,9 +595,9 @@ const PAIRS: [(char, char); 3] = [('(', ')'), ('[', ']'), ('{', '}')];
 
 /// Markers that wrap a one-line selection typed over it: twice for bold,
 /// strike or highlight.
-const MARKS: [char; 6] = ['*', '_', '`', '~', '=', '$'];
+const MARKS: [char; 5] = ['*', '`', '~', '=', '$'];
 
-/// Types a bracket the way editors pair them: an opener, or a Markdown
+/// Types a bracket the way editors pair them: an opener, or a Rin
 /// marker, over a one-line selection wraps it; an opener before whitespace, a closer or the end
 /// adds its closer; a closer just before the same closer, left open on its
 /// line, steps over it. False when `text` is not handled here.
@@ -839,13 +751,8 @@ fn context(blocks: &[Block], caret: usize) -> Option<Ctx> {
         return match &b.kind {
             BlockKind::CodeBlock { .. } if caret > b.span.start => Some(Ctx::Code),
             BlockKind::MathBlock { .. } if caret > b.span.start => Some(Ctx::Math),
-            BlockKind::Table(t) if !t.html => Some(Ctx::Table),
+            BlockKind::Table(_) => Some(Ctx::Table),
             BlockKind::Quote(inner) => context(inner, caret).or(Some(Ctx::Continuation)),
-            BlockKind::Aligned { blocks, .. } => context(blocks, caret),
-            // Lines go on with `> ` in an alert.
-            BlockKind::Container { blocks, fence: crate::ast::Fence::Alert, .. } => {
-                context(blocks, caret).or(Some(Ctx::Continuation))
-            }
             BlockKind::Container { blocks, .. } | BlockKind::FootnoteDef { blocks, .. } => context(blocks, caret),
             BlockKind::List(l) => l
                 .items
@@ -964,7 +871,7 @@ fn quote_prefix(line: &str) -> Option<(String, usize)> {
 fn table_tab(buf: &mut Buffer, doc: &Document, back: bool) -> bool {
     let caret = buf.selection().head;
     let Some(t) = doc.blocks.iter().find_map(|b| match &b.kind {
-        BlockKind::Table(t) if !t.html && b.span.start <= caret && caret <= b.span.end => Some(t),
+        BlockKind::Table(t) if b.span.start <= caret && caret <= b.span.end => Some(t),
         _ => None,
     }) else {
         return false;
@@ -1031,7 +938,7 @@ pub fn reference_prefix(src: &str, doc: &Document, caret: usize) -> Option<Range
         return None;
     }
     let b = src.as_bytes();
-    let start = caret - b[..caret].iter().rev().take_while(|&&c| crate::inline::is_label_byte(c)).count();
+    let start = caret - b[..caret].iter().rev().take_while(|&&c| rinc::inline::is_label_byte(c)).count();
     let at = start.checked_sub(1)?;
     if b[at] != b'@' {
         return None;
@@ -1096,9 +1003,7 @@ fn formulas(src: &str, blocks: &[Block], out: &mut Vec<Formula>) {
                     }
                 }
             }
-            BlockKind::Quote(bs)
-            | BlockKind::FootnoteDef { blocks: bs, .. }
-            | BlockKind::Aligned { blocks: bs, .. } => formulas(src, bs, out),
+            BlockKind::Quote(bs) | BlockKind::FootnoteDef { blocks: bs, .. } => formulas(src, bs, out),
             BlockKind::Container { title, blocks: bs, .. } => {
                 inlines(title, out);
                 formulas(src, bs, out);
@@ -1123,9 +1028,7 @@ pub(crate) fn each_inlines<'a>(blocks: &'a [Block], f: &mut dyn FnMut(&'a [Inlin
     for b in blocks {
         match &b.kind {
             BlockKind::Paragraph(i) | BlockKind::Heading { content: i, .. } => f(i),
-            BlockKind::Quote(bs)
-            | BlockKind::FootnoteDef { blocks: bs, .. }
-            | BlockKind::Aligned { blocks: bs, .. } => each_inlines(bs, f),
+            BlockKind::Quote(bs) | BlockKind::FootnoteDef { blocks: bs, .. } => each_inlines(bs, f),
             BlockKind::Container { title, blocks: bs, .. } => {
                 f(title);
                 each_inlines(bs, f);
@@ -1157,8 +1060,6 @@ pub fn widen_deletion(doc: &Document, range: Range<usize>) -> Range<usize> {
             | InlineKind::Strong(c)
             | InlineKind::Strike(c)
             | InlineKind::Highlight(c)
-            | InlineKind::Underline(c)
-            | InlineKind::Kbd(c)
             | InlineKind::Sub(c)
             | InlineKind::Sup(c)
             | InlineKind::Color { children: c, .. }
@@ -1440,7 +1341,7 @@ pub fn format_table(buf: &mut Buffer, doc: &Document) -> bool {
     let src = buf.text();
     let caret = buf.selection().head;
     let Some((span, t)) = doc.blocks.iter().find_map(|b| match &b.kind {
-        BlockKind::Table(t) if !t.html && b.span.start <= caret && caret <= b.span.end => Some((b.span.clone(), t)),
+        BlockKind::Table(t) if b.span.start <= caret && caret <= b.span.end => Some((b.span.clone(), t)),
         _ => None,
     }) else {
         return false;
@@ -1528,7 +1429,7 @@ fn table_text(buf: &Buffer, doc: &Document) -> Option<TableText> {
     let src = buf.text();
     let caret = buf.selection().head;
     let (span, t) = doc.blocks.iter().find_map(|b| match &b.kind {
-        BlockKind::Table(t) if !t.html && b.span.start <= caret && caret <= b.span.end => Some((b.span.clone(), t)),
+        BlockKind::Table(t) if b.span.start <= caret && caret <= b.span.end => Some((b.span.clone(), t)),
         _ => None,
     })?;
     let lines = 2 + t.rows.len();
@@ -1623,7 +1524,8 @@ pub fn delete_column(buf: &mut Buffer, doc: &Document) -> bool {
 }
 
 /// Aligns the caret's column as `align`, or, when it is aligned so
-/// already, takes the alignment off.
+/// already, takes the alignment off. Left is how a column aligns unless
+/// told otherwise, so aligning one left takes its alignment off.
 pub fn align_column(buf: &mut Buffer, doc: &Document, align: Align) -> bool {
     let Some(mut t) = table_text(buf, doc) else { return false };
     let a = &mut t.aligns[t.col];
@@ -1669,7 +1571,6 @@ pub fn delete_row(buf: &mut Buffer, doc: &Document) -> bool {
 
 fn delimiter(align: Align, w: usize) -> String {
     match align {
-        Align::Left => format!(":{}", "-".repeat(w - 1)),
         Align::Right => format!("{}:", "-".repeat(w - 1)),
         Align::Center => format!(":{}:", "-".repeat(w - 2)),
         Align::None => "-".repeat(w),
@@ -1741,22 +1642,22 @@ mod tests {
 
     #[test]
     fn table_columns_and_rows_are_added_and_removed() {
-        let t = "| Tool | Time |\n|:-----|-----:|\n| Ours | 1.2s |\n| Other | 2.8s |\n: Speed {#tbl-s}";
+        let t = "| Tool | Time |\n|------|-----:|\n| Ours | 1.2s |\n| Other | 2.8s |\n: Speed {#tbl-s}";
         let at = |needle: &str| t.replacen(needle, &format!("{needle}‸"), 1);
         assert_eq!(
             run(&at("| Ours"), |b, d| assert!(insert_column(b, d, false))),
-            "| Tool  |     | Time |\n| :---- | --- | ---: |\n| Ours  | |    | 1.2s |\n| Other |     | 2.8s |\n: Speed {#tbl-s}"
+            "| Tool  |     | Time |\n| ----- | --- | ---: |\n| Ours  | |    | 1.2s |\n| Other |     | 2.8s |\n: Speed {#tbl-s}"
         );
         assert_eq!(
             run(&at("| Tim"), |b, d| assert!(insert_column(b, d, true))),
-            "| Tool  | |    | Time |\n| :---- | --- | ---: |\n| Ours  |     | 1.2s |\n| Other |     | 2.8s |\n: Speed {#tbl-s}"
+            "| Tool  | |    | Time |\n| ----- | --- | ---: |\n| Ours  |     | 1.2s |\n| Other |     | 2.8s |\n: Speed {#tbl-s}"
         );
         assert_eq!(
             run(&at("| Tim"), |b, d| assert!(align_column(b, d, Align::Center))),
-            "| Tool  | |Time |\n| :---- | :--: |\n| Ours  | 1.2s |\n| Other | 2.8s |\n: Speed {#tbl-s}"
+            "| Tool  | |Time |\n| ----- | :--: |\n| Ours  | 1.2s |\n| Other | 2.8s |\n: Speed {#tbl-s}"
         );
         assert!(
-            run(&at("| Ours"), |b, d| assert!(align_column(b, d, Align::Left)))
+            run(&at("| Ours"), |b, d| assert!(align_column(b, d, Align::None)))
                 .starts_with("| Tool  | Time |\n| ----- | ---: |")
         );
         assert_eq!(run("not a ‸table", |b, d| assert!(!align_column(b, d, Align::Right))), "not a |table");
@@ -1766,7 +1667,7 @@ mod tests {
         );
         assert_eq!(
             run(&at("| Ours"), |b, d| assert!(delete_row(b, d))),
-            "| Tool  | Time |\n| :---- | ---: |\n| |Other | 2.8s |\n: Speed {#tbl-s}"
+            "| Tool  | Time |\n| ----- | ---: |\n| |Other | 2.8s |\n: Speed {#tbl-s}"
         );
         // One undo restores the table.
         let mut buf = Buffer::new(at("| Ours").replace('‸', ""));
@@ -1776,11 +1677,11 @@ mod tests {
         assert_eq!(buf.text(), t);
         assert_eq!(
             run(&at("| Ours"), |b, d| assert!(insert_row(b, d, true))),
-            "| Tool  | Time |\n| :---- | ---: |\n| |      |      |\n| Ours  | 1.2s |\n| Other | 2.8s |\n: Speed {#tbl-s}"
+            "| Tool  | Time |\n| ----- | ---: |\n| |      |      |\n| Ours  | 1.2s |\n| Other | 2.8s |\n: Speed {#tbl-s}"
         );
         assert_eq!(
             run(&at("| Tool"), |b, d| assert!(insert_row(b, d, false))),
-            "| Tool  | Time |\n| :---- | ---: |\n| |      |      |\n| Ours  | 1.2s |\n| Other | 2.8s |\n: Speed {#tbl-s}"
+            "| Tool  | Time |\n| ----- | ---: |\n| |      |      |\n| Ours  | 1.2s |\n| Other | 2.8s |\n: Speed {#tbl-s}"
         );
         assert_eq!(run(&at("| Tool"), |b, d| assert!(!insert_row(b, d, true))), at("| Tool").replace('‸', "|"));
         // A table of only a header keeps its `|---|` line (once dropped, the
@@ -1948,6 +1849,8 @@ mod tests {
         // Markers too: twice makes bold.
         assert!(type_bracket(&mut buf, "*") && type_bracket(&mut buf, "*"));
         assert_eq!((buf.text(), buf.selection().range()), ("a [**word**] here", 5..9));
+        // `_` marks nothing in Rin: it is typed over the selection.
+        assert!(!type_bracket(&mut buf, "_"));
         // Not with nothing selected, nor over lines.
         buf.set_selection(Selection::caret(0));
         assert!(!type_bracket(&mut buf, "="));
@@ -2100,16 +2003,13 @@ mod tests {
     #[test]
     fn enter_in_code_keeps_indentation() {
         assert_eq!(enter("```\n    x|\n```"), "```\n    x\n    |\n```");
-        // Indented code stays indented, so the new line is code too.
-        assert_eq!(enter("a\n\n    x|"), "a\n\n    x\n    |");
-        assert_eq!(enter("a\n\n      x|\n    y"), "a\n\n      x\n      |\n    y");
         assert_eq!(enter("$$\nx|\n$$"), "$$\nx\n|\n$$");
     }
 
     #[test]
-    fn shift_enter_in_a_table_cell_breaks_its_line() {
+    fn shift_enter_in_a_table_cell_does_nothing() {
         let soft = |t: &str| run(t, |b, d| newline(b, d, true));
-        assert_eq!(soft("| a | b |\n|---|---|\n| one‸ two | |"), "| a | b |\n|---|---|\n| one<br>| two | |");
+        assert_eq!(soft("| a | b |\n|---|---|\n| one‸ two | |"), "| a | b |\n|---|---|\n| one| two | |");
     }
 
     #[test]
@@ -2117,7 +2017,7 @@ mod tests {
         assert_eq!(enter("| a | b |\n|---|---|\n| 1 | 2 |‸"), "| a | b |\n|---|---|\n| 1 | 2 |\n| | |  |");
         // On the header: below the delimiter row.
         assert_eq!(enter("| a‸ | b |\n|---|---|\n| 1 | 2 |"), "| a | b |\n|---|---|\n| | |  |\n| 1 | 2 |");
-        assert_eq!(enter("| a | b |‸\n|:--|--:|"), "| a | b |\n|:--|--:|\n| | |  |");
+        assert_eq!(enter("| a | b |‸\n|---|--:|"), "| a | b |\n|---|--:|\n| | |  |");
         // Mid-row: the row stays whole.
         assert_eq!(
             enter("| a | b |\n|---|---|\n| 1‸ | 2 |\n| 3 | 4 |"),
@@ -2205,29 +2105,9 @@ mod tests {
         assert_eq!(run("# tit|le", |b, _| shift_heading(b, true)), "# tit|le");
         assert_eq!(run("## tit|le", |b, _| shift_heading(b, false)), "### tit|le");
         assert_eq!(run("###### tit|le", |b, _| shift_heading(b, false)), "tit|le");
-        // An underlined heading takes the `#`s, its underline gone.
-        assert_eq!(run("Tit|le\n=====\n\nx", |b, _| set_heading(b, 2)), "## Tit|le\n\nx");
-        assert_eq!(run("Tit|le\n---\n\nx", |b, _| set_heading(b, 0)), "Tit|le\n\nx");
-        assert_eq!(run("Two\nli|nes {#s}\n---", |b, _| set_heading(b, 1)), "# Two lines {#s}|");
-        assert_eq!(run("Tit|le\n---", |b, _| shift_heading(b, true)), "# Tit|le");
-        assert_eq!(run("Tit|le\n===", |b, _| shift_heading(b, false)), "## Tit|le");
-        assert_eq!(run("> Tit|le\n> ---", |b, _| set_heading(b, 3)), "> ### Tit|le");
-        assert_eq!(run("> Two\n> li|nes\n> ---", |b, _| set_heading(b, 1)), "> # Two lines|");
-        assert_eq!(run("- a\n  b|\n  --", |b, _| set_heading(b, 0)), "- a b|");
-        // Indented, the caret keeps its place in the text.
-        assert_eq!(run("  日|日\n===", |b, _| set_heading(b, 2)), "## 日|日");
-        // A rule after a blank line is not an underline.
-        assert_eq!(run("tit|le\n\n---", |b, _| set_heading(b, 2)), "## tit|le\n\n---");
+        // A rule after text is a rule, not an underline.
+        assert_eq!(run("tit|le\n---", |b, _| set_heading(b, 2)), "## tit|le\n---");
         assert_eq!(run("tit|le", |b, _| shift_heading(b, false)), "tit|le");
-        // An HTML heading keeps its tags and attributes; a paragraph keeps
-        // its alignment.
-        let h = "<h1 align=\"center\">tit|le</h1>";
-        assert_eq!(run(h, |b, _| set_heading(b, 3)), "<h3 align=\"center\">tit|le</h3>");
-        assert_eq!(run(h, |b, _| shift_heading(b, false)), "<h2 align=\"center\">tit|le</h2>");
-        assert_eq!(run(h, |b, _| set_heading(b, 0)), "<p align=\"center\">tit|le</p>");
-        assert_eq!(run("<H2>a|b</H2>", |b, _| set_heading(b, 0)), "a|b");
-        assert_eq!(run("|<h2>ab</h2>", |b, _| set_heading(b, 1)), "<h1>|ab</h1>");
-        assert_eq!(run("<h6>a|b</h6>", |b, _| shift_heading(b, false)), "a|b");
         assert_eq!(run("#hashtag| here", |b, _| shift_heading(b, true)), "###### #hashtag| here");
     }
 
@@ -2257,9 +2137,6 @@ mod tests {
         assert_eq!(clear("run `l‸s` or `*x*`"), "run l|s or `*x*`");
         assert_eq!(clear("`*x*‸`"), "`*x*|`");
         assert_eq!(clear("plain ‸text"), "plain |text");
-        // HTML tags go as markers do.
-        assert_eq!(clear("a <b>b‸old</b> c"), "a b|old c");
-        assert_eq!(clear("x<SUP>2‸</SUP>"), "x2|");
     }
 
     #[test]
@@ -2402,8 +2279,8 @@ mod tests {
         buf.undo();
         assert_eq!(buf.text(), src);
         // Unknown commands: that formula stays, the others convert.
-        let (text, _, r) = run("$\\foo{x}$ and\n\n$$ \\beta_{1} $$", 11..11);
-        assert_eq!((text.as_str(), r), ("$\\foo{x}$ and\n\n$$ beta_1 $$", (1, vec!["\\foo".to_owned()])));
+        let (text, _, r) = run("$\\foo{x}$ and\n\n$$\n\\beta_{1}\n$$", 11..11);
+        assert_eq!((text.as_str(), r), ("$\\foo{x}$ and\n\n$$\nbeta_1\n$$", (1, vec!["\\foo".to_owned()])));
     }
 
     #[test]
@@ -2489,13 +2366,13 @@ mod tests {
 
     #[test]
     fn formats_tables() {
-        let src = "Intro\n\n|Tool|Time|Note|\n|:-|-:|:-:|\n|Ours|1.2s|fast|\n|Theirs|10s|\n: Speed {#tbl}\n\nAfter";
+        let src = "Intro\n\n|Tool|Time|Note|\n|-|-:|:-:|\n|Ours|1.2s|fast|\n|Theirs|10s||\n: Speed {#tbl}\n\nAfter";
         let caret = src.find("Theirs").unwrap() + 2;
         let (ok, text, at) = format(src, caret);
         assert!(ok);
         assert_eq!(
             text,
-            "Intro\n\n| Tool   | Time | Note |\n| :----- | ---: | :--: |\n| Ours   | 1.2s | fast |\n| Theirs |  10s |      |\n: Speed {#tbl}\n\nAfter"
+            "Intro\n\n| Tool   | Time | Note |\n| ------ | ---: | :--: |\n| Ours   | 1.2s | fast |\n| Theirs |  10s |      |\n: Speed {#tbl}\n\nAfter"
         );
         assert_eq!(&text[at - 2..at + 4], "Theirs", "the caret stays in its cell");
         // Already formatted: nothing to undo.
@@ -2503,10 +2380,6 @@ mod tests {
         buf.set_selection(Selection::caret(at));
         assert!(format_table(&mut buf, &parse(&text)));
         assert!(!buf.can_undo());
-        // An HTML table is no pipe table to line up, nor Enter a new row.
-        let html = "<table>\n<tr><td>a</td><td>b</td></tr>\n</table>";
-        assert_eq!(format(html, 12), (false, html.to_owned(), 12));
-        assert!(!matches!(context(&parse(html).blocks, 12), Some(Ctx::Table)));
     }
 
     #[test]
@@ -2514,8 +2387,8 @@ mod tests {
         // On the `|` after "é" the old offset lands inside the "é" that the
         // new spacing moves under it (once a crash). A table of only a header
         // keeps its `|---|` line (once dropped).
-        let src = "aé|b\n-|-\n";
-        let (ok, text, at) = format(src, src.find('|').unwrap());
+        let src = "|aé|b|\n|-|-|\n";
+        let (ok, text, at) = format(src, src.find("é|").unwrap() + "é".len());
         assert!(ok);
         assert_eq!(text, "| aé  | b   |\n| --- | --- |\n");
         assert!(text.is_char_boundary(at), "{at}");
@@ -2523,15 +2396,16 @@ mod tests {
 
     #[test]
     fn keeps_escaped_pipes_and_wide_text() {
-        let (ok, text, _) = format("a|b\n-|-\n`x|y`|é\\|\n", 0);
+        let (ok, text, _) = format("|a|b|\n|-|-|\n|`x|y`|é\\||\n", 0);
         assert!(ok);
         assert_eq!(text, "| a     | b   |\n| ----- | --- |\n| `x|y` | é\\| |\n");
     }
 
     #[test]
-    fn leaves_tables_with_extra_cells_and_other_blocks_alone() {
+    fn leaves_rows_of_another_width_and_other_blocks_alone() {
+        // A row of another width is no row of the table, but text after it.
         let src = "| a | b |\n|---|---|\n| 1 | 2 | 3 |";
-        assert_eq!(format(src, 0), (false, src.to_owned(), 0));
+        assert_eq!(format(src, 0), (true, "| a   | b   |\n| --- | --- |\n| 1 | 2 | 3 |".to_owned(), 0));
         assert!(!format("text", 0).0);
     }
 }

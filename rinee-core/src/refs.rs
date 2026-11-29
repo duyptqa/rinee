@@ -55,8 +55,7 @@ pub fn numbering(doc: &Document) -> Numbering {
     cited.blocks(&doc.blocks);
     let number = |id: &str| cited.visited.iter().position(|&v| v == id).map_or(0, |i| i + 1);
     let written = (cited.notes.iter()).map(|(&id, &blocks)| (id, crate::ast::readable_blocks(blocks)));
-    let inline = (cited.inline_notes.iter()).map(|(&id, &content)| (id, crate::ast::plain_text(content)));
-    let footnotes = written.chain(inline).map(|(id, text)| (id.to_owned(), (number(id), text))).collect();
+    let footnotes = written.map(|(id, text)| (id.to_owned(), (number(id), text))).collect();
     c.out.footnotes = footnotes;
     c.out
 }
@@ -90,15 +89,13 @@ pub fn citation_keys(doc: &Document) -> Vec<String> {
 struct Cited<'a> {
     numbering: &'a Numbering,
     notes: HashMap<&'a str, &'a [Block]>,
-    /// `^[…]` notes, met as the walk reaches them.
-    inline_notes: HashMap<&'a str, &'a [Inline]>,
     visited: Vec<&'a str>,
     out: Vec<String>,
 }
 
 impl<'a> Cited<'a> {
     fn new(numbering: &'a Numbering) -> Self {
-        Self { numbering, notes: HashMap::new(), inline_notes: HashMap::new(), visited: Vec::new(), out: Vec::new() }
+        Self { numbering, notes: HashMap::new(), visited: Vec::new(), out: Vec::new() }
     }
 
     fn collect(&mut self, blocks: &'a [Block]) {
@@ -107,9 +104,7 @@ impl<'a> Cited<'a> {
                 BlockKind::FootnoteDef { id, blocks } => {
                     self.notes.entry(id).or_insert(blocks);
                 }
-                BlockKind::Quote(inner)
-                | BlockKind::Container { blocks: inner, .. }
-                | BlockKind::Aligned { blocks: inner, .. } => self.collect(inner),
+                BlockKind::Quote(inner) | BlockKind::Container { blocks: inner, .. } => self.collect(inner),
                 BlockKind::List(l) => l.items.iter().for_each(|it| self.collect(&it.blocks)),
                 BlockKind::DefList(items) => {
                     items.iter().flat_map(crate::ast::DefItem::parts).for_each(|bs| self.collect(bs))
@@ -124,7 +119,7 @@ impl<'a> Cited<'a> {
             match &b.kind {
                 BlockKind::Paragraph(i) | BlockKind::Heading { content: i, .. } => self.inlines(i),
                 BlockKind::Figure { image, .. } => self.inlines(std::slice::from_ref(image)),
-                BlockKind::Quote(inner) | BlockKind::Aligned { blocks: inner, .. } => self.blocks(inner),
+                BlockKind::Quote(inner) => self.blocks(inner),
                 BlockKind::Container { title, blocks, .. } => {
                     self.inlines(title);
                     self.blocks(blocks);
@@ -143,10 +138,7 @@ impl<'a> Cited<'a> {
                 | BlockKind::CodeBlock { .. }
                 | BlockKind::MathBlock { .. }
                 | BlockKind::ThematicBreak
-                | BlockKind::PageBreak
-                | BlockKind::Contents
-                | BlockKind::Comment
-                | BlockKind::LinkDef { .. } => {}
+                | BlockKind::PageBreak => {}
             }
         }
     }
@@ -162,11 +154,6 @@ impl<'a> Cited<'a> {
                         self.visited.push(id);
                         self.blocks(note);
                     }
-                }
-                InlineKind::Note { id, content } => {
-                    self.visited.push(id);
-                    self.inline_notes.insert(id, content);
-                    self.inlines(content);
                 }
                 _ => self.inlines(i.children()),
             }
@@ -266,7 +253,7 @@ impl Counters {
                     }
                     self.walk(blocks);
                 }
-                BlockKind::Quote(blocks) | BlockKind::Aligned { blocks, .. } => self.walk(blocks),
+                BlockKind::Quote(blocks) => self.walk(blocks),
                 BlockKind::List(l) => {
                     for item in &l.items {
                         self.walk(&item.blocks);
@@ -302,14 +289,6 @@ mod tests {
         assert_eq!(get("a"), Some((2, "The a note.".to_owned())));
         assert_eq!(get("c"), Some((3, "Inside.".to_owned())));
         assert_eq!((get("d"), get("x")), (Some((0, "Unused.".to_owned())), None));
-
-        // Notes written in place count in with the others, as read.
-        let n = numbering(&crate::parse("One^[In *place*.] two[^a] three^[Again, see @x].\n\n[^a]: A^[Nested.]."));
-        let get = |id: &str| n.footnotes.get(id).cloned();
-        assert_eq!(get("^1"), Some((1, "In place.".to_owned())));
-        assert_eq!(get("a"), Some((2, "A.".to_owned())));
-        assert_eq!(get("^3"), Some((3, "Nested.".to_owned())));
-        assert_eq!(get("^2"), Some((4, "Again, see @x".to_owned())));
     }
 
     fn text(src: &str, label: &str) -> Option<String> {
@@ -318,9 +297,9 @@ mod tests {
 
     const DOC: &str = "# Intro {#sec-intro}\n\n## Sub {#sec-sub}\n\n# Next {#sec-next}\n\n\
         | a |\n|---|\n| 1 |\n\n| b |\n|---|\n| 2 |\n: T {#tbl-a}\n\n\
-        ![Cap](x.png){#fig-a}\n\n$$ x $$ {#eq-a}\n\n$$ y $$\n\n$$ z $$ {#eq-b}\n\n\
+        ![Cap](x.png){#fig-a}\n\n$$\nx\n$$ {#eq-a}\n\n$$\ny\n$$\n\n$$\nz\n$$ {#eq-b}\n\n\
         ::: theorem {#thm-a}\nT.\n:::\n\n::: lemma {#lem-a}\nL.\n:::\n\n\
-        ::: theorem {#thm-b}\n$$ w $$ {#eq-c}\n:::\n\n::: note {#n}\nx\n:::\n\n::: proof {#p}\ny\n:::\n\n\
+        ::: theorem {#thm-b}\n$$\nw\n$$ {#eq-c}\n:::\n\n::: note {#n}\nx\n:::\n\n::: proof {#p}\ny\n:::\n\n\
         - ![In a list](y.png){#fig-b}\n";
 
     #[test]
@@ -361,7 +340,7 @@ mod tests {
 
     #[test]
     fn numbers_blocks_where_they_stand() {
-        let src = "# A\n\n## B\n\n| a |\n|---|\n| 1 |\n: Cap\n\n$$ x $$ {#e}\n\n$$ y $$\n\n::: lemma\nL.\n:::\n\n![](f.png)\n";
+        let src = "# A\n\n## B\n\n| a |\n|---|\n| 1 |\n: Cap\n\n$$\nx\n$$ {#e}\n\n$$\ny\n$$\n\n::: lemma\nL.\n:::\n\n![](f.png)\n";
         let blocks: Vec<String> = numbering(&parse(src)).blocks.into_values().collect();
         assert_eq!(blocks, ["1", "1.1", "Table 1", "(1)", "Lemma 1", "Figure 1"]);
         let plain = numbering(&parse("---\nnumbering: no\n---\n# A\n"));

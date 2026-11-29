@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use crate::ast::{Block, BlockKind, ContainerKind, Document, Fence, Inline, InlineKind, Span};
+use crate::ast::{Block, BlockKind, ContainerKind, Document, Inline, InlineKind, Span};
 use crate::refs::Numbering;
 
 /// The document as Markdown other tools read, image paths rewritten by
@@ -12,15 +12,7 @@ pub fn export(src: &str, doc: &Document, image_url: &dyn Fn(&str) -> String) -> 
     let numbering = crate::refs::numbering(doc);
     // GitHub makes anchors of the headings as written: numbered.
     let slugs = crate::outline::slugs_with(doc, |start| numbering.blocks.get(&start).cloned()).into_iter().collect();
-    let w = Writer {
-        src,
-        doc,
-        image_url,
-        numbering,
-        slugs,
-        footnote_ids: footnote_ids(&doc.blocks),
-        notes: Default::default(),
-    };
+    let w = Writer { src, doc, image_url, numbering, slugs };
     let mut edits: Vec<(Span, String)> = Vec::new();
     crate::edit::each_inlines(&doc.blocks, &mut |inl| {
         for i in inl {
@@ -35,37 +27,7 @@ pub fn export(src: &str, doc: &Document, image_url: &dyn Fn(&str) -> String) -> 
         let at = doc.front_matter.as_ref().map_or(0, |f| f.span.end);
         edits.push((at..at, toc));
     }
-    let mut out = apply(src, 0..src.len(), edits);
-    // Notes written in place, as footnotes at the end.
-    let notes = w.notes.into_inner();
-    if !notes.is_empty() {
-        out.truncate(out.trim_end().len());
-        out.push('\n');
-        for (label, text) in notes.values() {
-            out.push_str(&format!("\n[^{label}]: {text}"));
-        }
-        out.push('\n');
-    }
-    out
-}
-
-/// The ids of the document's footnotes.
-fn footnote_ids(blocks: &[Block]) -> std::collections::HashSet<String> {
-    let mut ids = std::collections::HashSet::new();
-    for b in blocks {
-        match &b.kind {
-            BlockKind::FootnoteDef { id, blocks } => {
-                ids.insert(id.clone());
-                ids.extend(footnote_ids(blocks));
-            }
-            BlockKind::Quote(bs) | BlockKind::Container { blocks: bs, .. } | BlockKind::Aligned { blocks: bs, .. } => {
-                ids.extend(footnote_ids(bs))
-            }
-            BlockKind::List(l) => l.items.iter().for_each(|it| ids.extend(footnote_ids(&it.blocks))),
-            _ => {}
-        }
-    }
-    ids
+    apply(src, 0..src.len(), edits)
 }
 
 /// Text for an HTML attribute value.
@@ -98,9 +60,6 @@ struct Writer<'a> {
     numbering: Numbering,
     /// Each heading's GitHub anchor, by where it starts.
     slugs: HashMap<usize, String>,
-    footnote_ids: std::collections::HashSet<String>,
-    /// Notes written in place, by number: their footnote label and text.
-    notes: std::cell::RefCell<std::collections::BTreeMap<usize, (String, String)>>,
 }
 
 impl Writer<'_> {
@@ -137,10 +96,6 @@ impl Writer<'_> {
     fn blocks(&self, blocks: &[Block], edits: &mut Vec<(Span, String)>) {
         for b in blocks {
             match &b.kind {
-                // An alert or `<details>`, which GitHub reads: as written.
-                BlockKind::Container { blocks: inner, fence: Fence::Alert | Fence::Details, .. } => {
-                    self.blocks(inner, edits)
-                }
                 BlockKind::Container { kind, title, blocks: inner, .. } => {
                     self.blocks(inner, edits);
                     let text = self.container(b, *kind, title, inner, edits);
@@ -149,10 +104,6 @@ impl Writer<'_> {
                 }
                 BlockKind::Figure { image, .. } => edits.push((b.span.clone(), self.figure(b, image))),
                 BlockKind::Table(t) => self.table(b, t, edits),
-                BlockKind::Contents => {
-                    let list = self.contents_list().unwrap_or_default();
-                    edits.push((b.span.clone(), list.trim_end().to_owned()));
-                }
                 BlockKind::PageBreak => {
                     // Its line, and the blank one after it.
                     let rest = &self.src[b.span.end..];
@@ -174,8 +125,6 @@ impl Writer<'_> {
                         edits.push((span, String::new()));
                     }
                 }
-                // GitHub shows an HTML <dl> as it is.
-                BlockKind::DefList(_) if self.src[b.span.clone()].trim_start().starts_with('<') => {}
                 BlockKind::DefList(items) => {
                     for it in items {
                         self.definitions(it, edits);
@@ -190,9 +139,7 @@ impl Writer<'_> {
                         edits.push((first.span.start..first.span.start, format!("{n} ")));
                     }
                 }
-                BlockKind::Quote(bs)
-                | BlockKind::FootnoteDef { blocks: bs, .. }
-                | BlockKind::Aligned { blocks: bs, .. } => self.blocks(bs, edits),
+                BlockKind::Quote(bs) | BlockKind::FootnoteDef { blocks: bs, .. } => self.blocks(bs, edits),
                 BlockKind::List(l) => l.items.iter().for_each(|it| self.blocks(&it.blocks, edits)),
                 _ => {}
             }
@@ -333,25 +280,12 @@ impl Writer<'_> {
                     None => self.src[i.span.clone()].to_owned(),
                 }
             }
-            // A note written in place becomes a footnote.
-            InlineKind::Note { id, content } => {
-                let n: usize = id.trim_start_matches('^').parse().unwrap_or(0);
-                let mut label = format!("note-{n}");
-                while self.footnote_ids.contains(&label) {
-                    label.push('x');
-                }
-                let text = self.children(content);
-                self.notes.borrow_mut().insert(n, (label.clone(), text));
-                format!("[^{label}]")
-            }
             // As GitHub reads math, when it converts.
             InlineKind::Math { math, .. } => match crate::to_latex::to_latex(math) {
                 Some(tex) => format!("$`{tex}`$"),
                 None => self.src[i.span.clone()].to_owned(),
             },
             InlineKind::Highlight(c) => tag("mark", "", c),
-            InlineKind::Underline(c) => tag("u", "", c),
-            InlineKind::Kbd(c) => tag("kbd", "", c),
             InlineKind::Sub(c) => tag("sub", "", c),
             InlineKind::Sup(c) => tag("sup", "", c),
             InlineKind::Color { color, background, children: c } => {
@@ -487,10 +421,6 @@ mod tests {
             "> **Theorem 1 (Pythagoras).**\n>\n> $`a^{2} + b^{2} = c^{2}`$\n\nBy Theorem 1.\n"
         );
         assert_eq!(md("::: proof\nClear.\n:::\n"), "> *Proof.*\n>\n> Clear. ∎\n");
-        let folded = "<details>\n<summary>More</summary>\n\nText.\n</details>\n";
-        assert_eq!(md(folded), folded);
-        // One written as an alert stays as written.
-        assert_eq!(md("> [!NOTE]\n> Use ==this==.\n"), "> [!NOTE]\n> Use <mark>this</mark>.\n");
         assert_eq!(md("One.\n\n\\newpage\n\nTwo.\n"), "One.\n\nTwo.\n");
     }
 
@@ -501,11 +431,11 @@ mod tests {
             "<img src=\"p.png\" alt=\"A plot\" width=\"60%\">\n\n*Figure 1: A plot*\n"
         );
         assert_eq!(md("![A plot](p.png)\n"), "![A plot](p.png)\n\n*Figure 1: A plot*\n");
-        assert_eq!(md("![A plot](<my p.png>){#fig-p}\n"), "![A plot](<my p.png>)\n\n*Figure 1: A plot*\n");
+        assert_eq!(md("![A plot](my%20p.png){#fig-p}\n"), "![A plot](my%20p.png)\n\n*Figure 1: A plot*\n");
         // In a paragraph, as written unless it has attributes.
         assert_eq!(
-            md("An ![icon](i.png){width=5%} and ![dot](<d o.png> \"Dot\").\n"),
-            "An <img src=\"i.png\" alt=\"icon\" width=\"5%\"> and ![dot](<d o.png> \"Dot\").\n"
+            md("An ![icon](i.png){width=5%} and ![dot](d.png \"Dot\").\n"),
+            "An <img src=\"i.png\" alt=\"icon\" width=\"5%\"> and ![dot](d.png \"Dot\").\n"
         );
         assert_eq!(
             md("| a | b |\n|---|---|\n| 1 | < |\n: ==Fast== speeds {#tbl-s}\n\nSee @tbl-s.\n"),
@@ -514,42 +444,21 @@ mod tests {
     }
 
     #[test]
-    fn notes_written_in_place_become_footnotes() {
-        assert_eq!(
-            md("One^[A ==short== note.] and two.[^a]\n\n[^a]: Kept.\n\nThree^[Last.]\n"),
-            "One[^note-1] and two.[^a]\n\n[^a]: Kept.\n\nThree[^note-2]\n\n[^note-1]: A <mark>short</mark> note.\n[^note-2]: Last.\n"
-        );
-        // A label the document already uses isn't taken.
-        assert!(md("A^[x]\n\n[^note-1]: Mine.\n").contains("A[^note-1x]"));
-    }
-
-    #[test]
     fn definition_lists_and_equation_labels() {
-        // GitHub shows an HTML <dl> itself.
-        let dl = "<dl>\n<dt>A</dt>\n<dd>B</dd>\n</dl>\n";
-        assert_eq!(md(dl), dl);
         assert_eq!(
             md("Latency\n: The ==delay==.\n\n    More on it.\n: Or a wait.\n\nNext.\n"),
             "**Latency**\n\nThe <mark>delay</mark>.\n\nMore on it.\n\nOr a wait.\n\nNext.\n"
         );
-        assert_eq!(md("$$ x^2 $$ {#eq-x}\n\nBy @eq-x.\n"), "```math\nx^{2} \\tag{1}\n```\n\nBy Equation 1.\n");
+        assert_eq!(md("$$\nx^2\n$$ {#eq-x}\n\nBy @eq-x.\n"), "```math\nx^{2} \\tag{1}\n```\n\nBy Equation 1.\n");
         // What doesn't convert stays as written, its label gone.
-        assert_eq!(md("$$ foo(x) $$ {#eq-x}\n"), "$$ foo(x) $$\n");
+        assert_eq!(md("$$\nfoo(x)\n$$ {#eq-x}\n"), "$$\nfoo(x)\n$$\n");
     }
 
     #[test]
     fn math_becomes_latex_as_github_reads_it() {
         assert_eq!(md("Area $pi r^2$ and $foo(x)$.\n"), "Area $`\\pi r^{2}`$ and $foo(x)$.\n");
         assert_eq!(md("$$\nsum_(i=1)^n i\n$$\n"), "```math\n\\sum_{i=1}^{n} i\n```\n");
-        assert_eq!(md("> $$ a/b $$\n"), "> $$\\frac{a}{b}$$\n");
-    }
-
-    #[test]
-    fn toc_lines_become_contents_lists() {
-        assert_eq!(
-            md("# Intro\n\n[TOC]\n\n## Scope\n"),
-            "# 1 Intro\n\n**Contents**\n\n- [1 Intro](#1-intro)\n  - [1.1 Scope](#11-scope)\n\n## 1.1 Scope\n"
-        );
+        assert_eq!(md("> $$\n> a/b\n> $$\n"), "> $$\\frac{a}{b}$$\n");
     }
 
     #[test]

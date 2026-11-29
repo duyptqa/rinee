@@ -152,7 +152,7 @@ pub fn layout(src: &str, doc: &Document) -> Vec<Piece> {
 /// Renders one piece. Offsets inside are relative to the piece start, so a
 /// piece renders identically wherever it is in the document.
 pub fn render_piece(src: &str, doc: &Document, piece: &Piece, sel: Range<usize>, res: &dyn Resources) -> String {
-    let mut r = Renderer { src, doc, base: piece.span.start, sel, res, out: String::new(), html_lists: 0 };
+    let mut r = Renderer { src, base: piece.span.start, sel, res, out: String::new() };
     match piece.kind {
         PieceKind::Block(i) => r.block(&doc.blocks[i], true),
         PieceKind::FrontMatter => r.front_matter(&piece.span),
@@ -211,14 +211,10 @@ fn blank_lines(src: &str, gap: Span, at_start: bool, at_end: bool, out: &mut Vec
 
 struct Renderer<'a> {
     src: &'a str,
-    /// The whole document, which a table of contents lists.
-    doc: &'a Document,
     base: usize,
     sel: Range<usize>,
     res: &'a dyn Resources,
     out: String,
-    /// How many HTML lists the one drawn is in, to indent its items.
-    html_lists: usize,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -229,9 +225,6 @@ enum Gap {
     MarkerLines,
     /// Visible text (indentation, newlines).
     Plain,
-    /// Between HTML tags: all hidden but a newline ending a line with
-    /// text, so lines of tags alone and indentation take no room.
-    Html,
 }
 
 impl Renderer<'_> {
@@ -310,19 +303,6 @@ impl Renderer<'_> {
         match kind {
             Gap::Plain => self.run(span, ""),
             Gap::MarkerLines => self.run(span, "mk"),
-            Gap::Html => {
-                let mut start = span.start;
-                for (i, c) in self.src[span.clone()].char_indices() {
-                    let nl = span.start + i;
-                    let line = &self.src[self.src[..nl].rfind('\n').map_or(0, |p| p + 1)..nl];
-                    if c == '\n' && !tags_only(line) {
-                        self.run(start..nl, "mk");
-                        self.run(nl..nl + 1, "");
-                        start = nl + 1;
-                    }
-                }
-                self.run(start..span.end, "mk");
-            }
             Gap::Marker => {
                 let mut start = span.start;
                 for (i, c) in self.src[span.clone()].char_indices() {
@@ -347,34 +327,6 @@ impl Renderer<'_> {
         );
     }
 
-    /// A `[TOC]` line, away from the caret: the headings, numbered, each
-    /// marked with its place among them (`data-toc`) for a click to reach.
-    fn contents(&mut self, span: &Span) {
-        self.widget_open("span", "toc", span);
-        let title = crate::locale::of(self.doc).outline;
-        let _ = write!(self.out, "<span class=\"toc-title\">{}</span>", escape(title));
-        let headings: Vec<(usize, u8, String)> = (self.doc.blocks.iter())
-            .filter_map(|b| match &b.kind {
-                BlockKind::Heading { level, content, .. } => Some((b.span.start, *level, plain_text(content))),
-                _ => None,
-            })
-            .collect();
-        let top = headings.iter().map(|h| h.1).min().unwrap_or(1);
-        for (k, (start, level, title)) in headings.iter().enumerate() {
-            let number = self.res.number(*start).map(|n| format!("{} ", escape(&n))).unwrap_or_default();
-            let indent = f32::from(level - top) * 1.2;
-            let _ = write!(
-                self.out,
-                "<span class=\"toc-item\" data-toc=\"{k}\" style=\"padding-left:{indent}em\">{number}{}</span>",
-                escape(title)
-            );
-        }
-        if headings.is_empty() {
-            self.out.push_str("<span class=\"toc-empty\">Headings appear here.</span>");
-        }
-        self.out.push_str("</span>");
-    }
-
     fn front_matter(&mut self, span: &Span) {
         let _ = write!(self.out, "<div class=\"b frontmatter{}\" spellcheck=\"false\">", self.on(span));
         self.run(span.clone(), "");
@@ -390,7 +342,6 @@ impl Renderer<'_> {
             BlockKind::CodeBlock { .. } => "code".to_owned(),
             BlockKind::MathBlock { .. } => "mathblock".to_owned(),
             BlockKind::Quote(_) => "quote".to_owned(),
-            BlockKind::Aligned { .. } => "aligned".to_owned(),
             BlockKind::List(l) => if l.ordered { "list ol" } else { "list ul" }.to_owned(),
             BlockKind::DefList(_) => "dl".to_owned(),
             BlockKind::Table(_) => "table".to_owned(),
@@ -400,9 +351,6 @@ impl Renderer<'_> {
             BlockKind::FootnoteDef { .. } => "fndef".to_owned(),
             BlockKind::ThematicBreak => "hr".to_owned(),
             BlockKind::PageBreak => "pagebreak".to_owned(),
-            BlockKind::Contents => "toc".to_owned(),
-            BlockKind::LinkDef { .. } => "linkdef".to_owned(),
-            BlockKind::Comment => "comment".to_owned(),
         };
         let num = self.res.number(b.span.start);
         let extra = match (&b.kind, &num) {
@@ -417,12 +365,6 @@ impl Renderer<'_> {
             },
             _ => String::new(),
         };
-        let extra = match &b.kind {
-            BlockKind::Aligned { align, .. } | BlockKind::Heading { align, .. } if *align != Align::None => {
-                format!("{extra} style=\"text-align:{}\"", align.name())
-            }
-            _ => extra,
-        };
         // Code and math are not prose to spell-check.
         let spell = match b.kind {
             BlockKind::CodeBlock { .. } | BlockKind::MathBlock { .. } => " spellcheck=\"false\"",
@@ -430,15 +372,6 @@ impl Renderer<'_> {
         };
         let _ = write!(self.out, "<{tag} class=\"{base} {class}{}\"{extra}{spell}>", self.on(&b.span));
         match &b.kind {
-            // A setext heading's underline, a line of its own, is hidden
-            // with the break before it.
-            BlockKind::Heading { content: inl, .. }
-                if let Some(under) =
-                    inl.last().and_then(|i| self.src[i.span.end..b.span.end].find('\n').map(|n| i.span.end + n)) =>
-            {
-                self.inlines(inl, b.span.start..under, Gap::Marker);
-                self.gap(under..b.span.end, Gap::MarkerLines);
-            }
             BlockKind::Paragraph(inl) | BlockKind::Heading { content: inl, .. } => {
                 self.inlines(inl, b.span.clone(), Gap::Marker);
             }
@@ -487,63 +420,15 @@ impl Renderer<'_> {
                     },
                 }
             }
-            // Written with tags, its tag lines hidden, as an aligned block's.
-            BlockKind::Quote(blocks) if self.src[b.span.clone()].trim_start().starts_with('<') => {
-                let first = blocks.first().map_or(b.span.end, |f| f.span.start);
-                let last = blocks.last().map_or(first, |l| l.span.end);
-                self.gap(b.span.start..first, Gap::MarkerLines);
-                self.blocks(blocks, first..last, Gap::Plain);
-                self.gap(last..b.span.end, Gap::MarkerLines);
-            }
             BlockKind::Quote(blocks) => self.blocks(blocks, b.span.clone(), Gap::Marker),
-            // Its tags, on lines of their own or around the text, are markers.
-            BlockKind::Aligned { blocks, .. } => {
-                let first = blocks.first().map_or(b.span.end, |f| f.span.start);
-                let last = blocks.last().map_or(first, |l| l.span.end);
-                self.gap(b.span.start..first, Gap::MarkerLines);
-                self.blocks(blocks, first..last, Gap::Plain);
-                self.gap(last..b.span.end, Gap::MarkerLines);
-            }
-            // Written with tags: those hidden, each item's drawn as a
-            // bullet or its number.
-            BlockKind::List(l) if self.src[b.span.clone()].trim_start().starts_with('<') => {
-                let mut pos = b.span.start;
-                self.html_lists += 1;
-                for (n, item) in l.items.iter().enumerate() {
-                    self.gap(pos..item.span.start, Gap::Html);
-                    let mark = if l.ordered { format!("{}.", l.start + n as u64) } else { "•".to_owned() };
-                    self.list_item(item, l.ordered, Some(&mark));
-                    pos = item.span.end;
-                }
-                self.html_lists -= 1;
-                self.gap(pos..b.span.end, Gap::Html);
-            }
             BlockKind::List(l) => {
                 let mut pos = b.span.start;
                 for item in &l.items {
                     self.gap(pos..item.span.start, Gap::Plain);
-                    self.list_item(item, l.ordered, None);
+                    self.list_item(item, l.ordered);
                     pos = item.span.end;
                 }
                 self.gap(pos..b.span.end, Gap::Plain);
-            }
-            // Written with tags: those hidden.
-            BlockKind::DefList(items) if self.src[b.span.clone()].trim_start().starts_with('<') => {
-                let mut pos = b.span.start;
-                for it in items {
-                    self.gap(pos..it.term.span.start, Gap::Marker);
-                    self.block(&it.term, false);
-                    pos = it.term.span.end;
-                    for d in &it.defs {
-                        self.gap(pos..d.span.start, Gap::Marker);
-                        let _ = write!(self.out, "<span class=\"dd{}\">", self.on(&d.span));
-                        self.run(d.marker.clone(), "mk");
-                        self.blocks(&d.blocks, d.marker.end..d.span.end, Gap::Plain);
-                        self.out.push_str("</span>");
-                        pos = d.span.end;
-                    }
-                }
-                self.gap(pos..b.span.end, Gap::MarkerLines);
             }
             BlockKind::DefList(items) => {
                 let mut pos = b.span.start;
@@ -569,8 +454,8 @@ impl Renderer<'_> {
                     self.table(t, &b.span, num.as_deref());
                 }
             }
-            BlockKind::Container { kind, title, blocks, fence, .. } => {
-                self.container(*kind, title, blocks, &b.span, num.as_deref(), *fence)
+            BlockKind::Container { kind, title, blocks, .. } => {
+                self.container(*kind, title, blocks, &b.span, num.as_deref())
             }
             BlockKind::FootnoteDef { id, blocks } => {
                 let body_start = blocks.first().map_or(b.span.end, |f| f.span.start);
@@ -586,9 +471,6 @@ impl Renderer<'_> {
                 self.blocks(blocks, body_start..b.span.end, Gap::Plain);
             }
             BlockKind::ThematicBreak | BlockKind::PageBreak => self.run(b.span.clone(), "rule"),
-            BlockKind::Contents if self.active(&b.span) => self.run(b.span.clone(), ""),
-            BlockKind::Contents => self.contents(&b.span),
-            BlockKind::LinkDef { .. } | BlockKind::Comment => self.run(b.span.clone(), ""),
         }
         let _ = write!(self.out, "</{tag}>");
     }
@@ -604,24 +486,8 @@ impl Renderer<'_> {
         self.gap(pos..span.end, gap);
     }
 
-    /// An item, its marker drawn as `tag_mark` when that is an `<li>`.
-    fn list_item(&mut self, item: &ListItem, ordered: bool, tag_mark: Option<&str>) {
+    fn list_item(&mut self, item: &ListItem, ordered: bool) {
         let _ = write!(self.out, "<span class=\"li{}\">", self.on(&item.span));
-        if let Some(mark) = tag_mark {
-            let text = escape(&self.src[item.marker.clone()]);
-            let o = self.rel(item.marker.start);
-            // Indented by how deep it is, its source's spaces hidden (in
-            // rem: away from the caret the marker's own font size is 0).
-            let indent = 1.5 * (self.html_lists - 1) as f32;
-            let _ = write!(
-                self.out,
-                "<span class=\"lm tag\" style=\"margin-left:calc({indent}rem * var(--zoom, 1))\" data-mark=\"{}\" data-o=\"{o}\">{text}</span>",
-                escape(mark)
-            );
-            self.blocks(&item.blocks, item.marker.end..item.span.end, Gap::Html);
-            self.out.push_str("</span>");
-            return;
-        }
         let class = match item.task {
             Some(true) => "lm task done",
             Some(false) => "lm task",
@@ -633,40 +499,14 @@ impl Renderer<'_> {
         self.out.push_str("</span>");
     }
 
-    /// A `:::` container, or an `alert` (`> [!NOTE]`), whose lines' `>`
-    /// are markers as in a quote and which has no closing line, or a
-    /// `<details>`, headed by its summary.
-    fn container(
-        &mut self,
-        kind: ContainerKind,
-        title: &[Inline],
-        blocks: &[Block],
-        span: &Span,
-        num: Option<&str>,
-        fence: Fence,
-    ) {
-        let line_end = |p: usize| self.src[p..span.end].find('\n').map_or(span.end, |q| p + q);
-        // The head: the first line, or a `<details>`' summary line too.
-        let (head_start, open_end) = match (fence, title.first(), title.last()) {
-            (Fence::Details, Some(first), Some(last)) => {
-                (self.src[..first.span.start].rfind('\n').map_or(0, |q| q + 1).max(span.start), line_end(last.span.end))
-            }
-            _ => (span.start, line_end(span.start)),
-        };
-        // The closing `:::` or `</details>` line, with the newline before it.
+    /// A `:::` container: its head line, what it holds, its closing line.
+    fn container(&mut self, kind: ContainerKind, title: &[Inline], blocks: &[Block], span: &Span, num: Option<&str>) {
+        let open_end = self.src[span.start..span.end].find('\n').map_or(span.end, |q| span.start + q);
+        // The closing `:::` line, with the newline before it.
         let close_start = self.src[span.start..span.end]
             .rfind('\n')
             .map(|p| span.start + p)
-            .filter(|&p| {
-                let last = self.src[p + 1..span.end].trim();
-                p >= open_end
-                    && match fence {
-                        Fence::Colons => last.len() >= 3 && last.bytes().all(|c| c == b':'),
-                        // An alert ends with its last line.
-                        Fence::Alert => false,
-                        Fence::Details => last.eq_ignore_ascii_case("</details>"),
-                    }
-            })
+            .filter(|&p| p >= open_end && self.src[p + 1..span.end].trim() == ":::")
             .unwrap_or(span.end);
         let name = escape(num.unwrap_or(kind.display_name()));
         let _ = write!(
@@ -674,13 +514,11 @@ impl Renderer<'_> {
             "<span class=\"chead{}\" data-name=\"{name}\">",
             if title.is_empty() { " untitled" } else { "" }
         );
-        self.gap(span.start..head_start, Gap::MarkerLines);
-        self.inlines(title, head_start..open_end, Gap::Marker);
+        self.inlines(title, span.start..open_end, Gap::Marker);
         self.out.push_str("</span>");
         let body_end = blocks.last().map_or(open_end, |b| b.span.end).max(open_end).min(close_start);
-        let body = if fence == Fence::Alert { Gap::Marker } else { Gap::Plain };
-        self.blocks(blocks, open_end..body_end, body);
-        self.gap(body_end..close_start, body);
+        self.blocks(blocks, open_end..body_end, Gap::Plain);
+        self.gap(body_end..close_start, Gap::Plain);
         self.gap(close_start..span.end, Gap::MarkerLines);
     }
 
@@ -698,7 +536,7 @@ impl Renderer<'_> {
                 let colspan = 1 + row[c + 1..].iter().take_while(|x| x.merge == Merge::Left).count();
                 let rowspan =
                     1 + rows[r + 1..].iter().take_while(|row| row.get(c).is_some_and(|x| x.merge == Merge::Up)).count();
-                let tag = if r == 0 && !t.headless { "th" } else { "td" };
+                let tag = if r == 0 { "th" } else { "td" };
                 let _ = write!(self.out, "<{tag}");
                 if colspan > 1 {
                     let _ = write!(self.out, " colspan=\"{colspan}\"");
@@ -753,49 +591,11 @@ impl Renderer<'_> {
     fn inline(&mut self, i: &Inline) {
         let span = i.span.clone();
         match &i.kind {
-            // An entity: its character, away from the caret.
-            InlineKind::Text(t) if t.len() != span.len() => {
-                let _ = write!(self.out, "<span class=\"i ent{}\" data-char=\"{}\">", self.on(&span), escape(t));
-                self.run(span, "mk");
-                self.out.push_str("</span>");
-            }
-            // Between two pieces of text on one line (an HTML item's text
-            // and what was typed after its `</li>`), the break is part of
-            // the tag between: hidden with it, a space as exports have.
-            InlineKind::SoftBreak if &self.src[span.clone()] != "\n" => {
-                let _ = write!(self.out, "<span class=\"i ent{}\" data-char=\" \">", self.on(&span));
-                self.run(span, "mk");
-                self.out.push_str("</span>");
-            }
             InlineKind::Text(_) | InlineKind::SoftBreak => self.run(span, ""),
-            // The shortcode by the caret, else the emoji (drawn from the
-            // attribute, the source kept in the view).
-            InlineKind::Emoji(e) => {
-                let _ = write!(self.out, "<span class=\"i emoji{}\" data-emoji=\"{}\">", self.on(&span), escape(e));
-                self.run(span, "mk");
-                self.out.push_str("</span>");
-            }
-            // Its tag, a marker away from the caret.
-            InlineKind::Anchor(_) | InlineKind::Tag => {
-                let _ = write!(self.out, "<span class=\"i anchor{}\">", self.on(&span));
-                self.run(span, "mk");
-                self.out.push_str("</span>");
-            }
-            InlineKind::Comment => {
-                self.out.push_str("<span class=\"i comment\">");
-                self.run(span, "");
-                self.out.push_str("</span>");
-            }
             InlineKind::Escape(_) => {
                 let _ = write!(self.out, "<span class=\"i esc{}\">", self.on(&span));
                 self.run(span.start..span.start + 1, "mk");
                 self.run(span.start + 1..span.end, "");
-                self.out.push_str("</span>");
-            }
-            // `<br>`: the tag, a line break where the caret is away.
-            InlineKind::HardBreak if !self.src[span.clone()].ends_with('\n') => {
-                let _ = write!(self.out, "<span class=\"i hb tag{}\">", self.on(&span));
-                self.run(span, "mk");
                 self.out.push_str("</span>");
             }
             InlineKind::HardBreak => {
@@ -807,12 +607,7 @@ impl Renderer<'_> {
             InlineKind::Code { content, code } => {
                 let _ = write!(self.out, "<code class=\"i{}\" spellcheck=\"false\">", self.on(&span));
                 self.run(span.start..content.start, "mk");
-                // `<code>&lt;div&gt;</code>`: `<div>`, away from the caret.
-                if self.src[span.clone()].starts_with('<') && *code != self.src[content.clone()] {
-                    let _ = write!(self.out, "<span class=\"i ent{}\" data-char=\"{}\">", self.on(&span), escape(code));
-                    self.run(content.clone(), "mk");
-                    self.out.push_str("</span>");
-                } else if *code != self.src[content.clone()] && *code == self.src[content.clone()].replace("\\|", "|") {
+                if *code != self.src[content.clone()] && *code == self.src[content.clone()].replace("\\|", "|") {
                     // A table's `\|`: its backslash a marker.
                     let mut at = content.start;
                     for (i, _) in self.src[content.clone()].match_indices("\\|") {
@@ -855,8 +650,6 @@ impl Renderer<'_> {
             InlineKind::Strong(_) => self.element("strong", "", i, ""),
             InlineKind::Strike(_) => self.element("s", "", i, ""),
             InlineKind::Highlight(_) => self.element("mark", "", i, ""),
-            InlineKind::Underline(_) => self.element("u", "", i, ""),
-            InlineKind::Kbd(_) => self.element("kbd", "", i, ""),
             InlineKind::Sub(_) => self.element("sub", "", i, ""),
             InlineKind::Sup(_) => self.element("sup", "", i, ""),
             InlineKind::Color { color, background, .. } => {
@@ -925,7 +718,7 @@ impl Renderer<'_> {
                 }
             },
             // Away from the caret it reads as its number, its text on hover.
-            InlineKind::FootnoteRef(id) | InlineKind::Note { id, .. } => match self.res.footnote(id) {
+            InlineKind::FootnoteRef(id) => match self.res.footnote(id) {
                 NoteTarget::Missing => {
                     let _ = write!(
                         self.out,
@@ -949,16 +742,6 @@ impl Renderer<'_> {
             },
         }
     }
-}
-
-/// Whether `line` holds only HTML tags (or nothing).
-fn tags_only(line: &str) -> bool {
-    let mut rest = line.trim();
-    while let Some(after) = rest.strip_prefix('<') {
-        let Some(end) = after.find('>') else { return false };
-        rest = after[end + 1..].trim_start();
-    }
-    rest.is_empty()
 }
 
 /// A CSS length for a user width (`60%`, `300px`, `5cm`, or a bare number of
@@ -1133,13 +916,13 @@ mod tests {
 
     #[test]
     fn code_and_math_are_not_spell_checked() {
-        let src = "Prose `code` and $x$.\n\n```\nfn\n```\n\n$$ y $$\n\nMore prose.";
+        let src = "Prose `code` and $x$.\n\n```\nfn\n```\n\n$$\ny\n$$\n\nMore prose.";
         let view = render(src, &parse(src), src.len()..src.len(), &NoResources);
         let off = |text: &str| {
             let b = view.iter().find(|b| b.html.contains(text)).unwrap();
             b.html.matches("spellcheck=\"false\"").count()
         };
-        assert_eq!((off("Prose"), off("fn"), off(" y "), off("More")), (2, 1, 1, 0));
+        assert_eq!((off("Prose"), off("fn"), off("\ny\n"), off("More")), (2, 1, 1, 0));
     }
 
     #[test]
@@ -1153,7 +936,7 @@ mod tests {
                 Some(format!("{url} was not found"))
             }
         }
-        let src = "See $\\alpha$ here.\n\n$$ \\beta $$";
+        let src = "See $\\alpha$ here.\n\n$$\n\\beta\n$$";
         let html: String =
             render(src, &parse(src), src.len()..src.len(), &Broken).into_iter().map(|b| b.html).collect();
         assert!(html.contains("class=\"i mathsrc math-error\" title=\"bad &lt;\\alpha&gt;\""), "{html}");
@@ -1217,7 +1000,7 @@ mod tests {
 
     #[test]
     fn numbered_blocks_carry_their_numbers() {
-        let src = "# H\n\n![Cap](f.png)\n\n| a |\n|---|\n| 1 |\n: T\n\n$$ x $$ {#e}\n\n::: lemma\nL.\n:::";
+        let src = "# H\n\n![Cap](f.png)\n\n| a |\n|---|\n| 1 |\n: T\n\n$$\nx\n$$ {#e}\n\n::: lemma\nL.\n:::";
         let view = render(src, &parse(src), 0..0, &All);
         let html: String = view.iter().map(|b| b.html.as_str()).collect();
         assert!(html.contains("<div class=\"b h h1 on\" data-num=\"N0\">"), "{html}");
@@ -1322,36 +1105,22 @@ mod tests {
     }
 
     #[test]
-    fn alerts_tile_and_are_callouts() {
+    fn any_text_tiles_and_containers_are_callouts() {
         for src in [
-            "<details>\n<summary>How *to*</summary>\n\nRun.\n</details>",
-            "<details open><summary>S</summary>\nB\n</details>\n\nx",
-            "<details>\nNo summary.\n</details>",
-            "> [!NOTE]\n> Use *this*.\n>\n> Two.",
-            "> [!TIP] Better {#tip-a}\n> a\nlazy",
-            "> [!WARNING]",
-            "x\n\n> [!caution]\n> - a\n",
-            "<p align=\"center\">\n  <img src=\"a.png\">\n  <b>x</b>\n</p>\n\nz",
-            "<p align=\"right\">*Signed*</p>",
-            "<h1 align=\"center\">My *App*</h1>\n\nx",
-            "<a name=\"top\"></a>\n\n## <a id=\"i\"></a>In\n\n[up](#top)",
-            "<table>\n<tr><th>A</th><th>B</th></tr>\n<tr><td colspan=2>*x*</td></tr>\n</table>\n\nz",
-            "<center>\n\n**c**\n\n</center>\n\n<center>x</center>",
-            "<dl>\n  <dt>T *t*</dt>\n  <dd>d</dd>\n  <dd></dd>\n<dt></dt>\n</dl>",
-            "<ul>\n  <li>one</li> more\n  <li>two</li>\n</ul>",
-            "Title\n=====\n\nTwo *lines*\nof it {#sec}\n---\n\n- a\n  --",
-            "| a | b |\n|---|---|\n| `x \\| y \\|` | z |",
-            "Text\n\n    fn a() {\n\n\t  b\n    }\n\n- i\n\n      code",
-            "[bar]: /b\n  \"Bar\"\n# H\n[x]: /x\n\n[bar] [x]",
-            "<ol start=2>\n  <li>a *b*</li>\n  <li>\n    c\n  </li>\n</ol>\n\n<ul><li>x</li><li></li></ul>",
-            "<ul>\n  <li>a\n    <ul>\n      <li>b</li>\n    </ul>\n  </li>\n</ul>",
-            "<blockquote>\n\n> q\n\n- l\n\n</blockquote>\n\n<blockquote>one\ntwo</blockquote>",
-            "<pre>\n  a &lt; b\n</pre>\n\n<pre><code>x</code></pre>",
-            "<q>a **b**</q> <q>",
-            "<abbr title=\"t\">A</abbr> <small>**b**</small> <span>",
-            "Tom &amp; Jerry&nbsp;&copy; &bogus; <code>&lt;a&gt;</code> <code>",
-            "<picture>\n  <source srcset=\"d.png\">\n  <img alt=\"L\" src=\"l.png\">\n</picture>\n\nx <picture><img src=\"a.png\"></picture> y",
-            "<div align=\"center\">\n\n# T\n\n- a\n\n</div>",
+            "::: details How *to*\nRun.\n:::",
+            "::: tip Better {#tip-a}\na\n:::\nafter",
+            "::: theorem T\n- a\n  - b\n:::\n\n::: tip\nopen",
+            "> Use *this*.\n>\n> Two.\n\n>",
+            "# T {#sec}\n\n- a\n  b\n- [x] c\n\n3. n",
+            "| a | b |\n|---|:-:|\n| `x \\| y \\|` | < |\n: Cap {#tbl-a}",
+            "```rust\nfn a() {\n\n  b\n}\n```\n\n- i\n\n  ```\n  code\n  ```",
+            "$$\nx^2\n$$ {#eq-a}\n\nSee @eq-a and $y$.",
+            "Term\n: Def *one*\n: Two\n  more",
+            "[^n]: A note.\n  More.\n\nText[^n] and [^gone].",
+            "<https://x.y> and <a@b.co>, {red}c{/} ==m== ~~s~~ H~2~O \\*",
+            "[a](b \"t\") ![i](p.png){width=50%}\n\n---\n\n\\newpage",
+            // Text that isn't Rin still tiles, as plain text.
+            "Title\n=====\n\n<b>x</b> &amp; [TOC] :tada: ^[n]",
         ] {
             let mut positions: Vec<usize> = src.char_indices().map(|(i, _)| i).collect();
             positions.push(src.len());
@@ -1359,14 +1128,8 @@ mod tests {
                 assert_tiles(src, p..p, &All);
             }
         }
-        let view = render("> [!TIP]\n> a", &parse("> [!TIP]\n> a"), 0..0, &NoResources);
+        let view = render("::: tip\na\n:::", &parse("::: tip\na\n:::"), 0..0, &NoResources);
         assert!(view[0].html.contains("callout tip"), "{}", view[0].html);
-        let src = "<h2 align=\"right\">Hi</h2>";
-        let view = render(src, &parse(src), 0..0, &NoResources);
-        assert!(view[0].html.contains("class=\"b h h2 on\" style=\"text-align:right\""), "{}", view[0].html);
-        let src = "<p align=\"center\">Hi</p>";
-        let view = render(src, &parse(src), src.len()..src.len(), &NoResources);
-        assert!(view[0].html.contains("class=\"b aligned on\" style=\"text-align:center\""), "{}", view[0].html);
     }
 
     #[test]
@@ -1423,37 +1186,6 @@ mod tests {
         assert!(away[0].html.contains("<img src=\"asset://p.png\""));
         let near = render(src, &parse(src), 3..3, &All);
         assert!(near[0].html.contains("mathsrc on"));
-    }
-
-    #[test]
-    fn emoji_show_their_shortcode_by_the_caret() {
-        let src = "Go :tada:";
-        let away = &render(src, &parse(src), 0..0, &NoResources)[0].html;
-        assert!(
-            away.contains(
-                "<span class=\"i emoji\" data-emoji=\"🎉\"><span class=\"mk\" data-o=\"3\">:tada:</span></span>"
-            ),
-            "{away}"
-        );
-        let near = &render(src, &parse(src), 9..9, &NoResources)[0].html;
-        assert!(near.contains("class=\"i emoji on\""), "{near}");
-    }
-
-    #[test]
-    fn toc_lines_list_the_headings_away_from_the_caret() {
-        let src = "# Intro\n\n[TOC]\n\n## Scope & aims\n";
-        let piece =
-            |sel| render(src, &parse(src), sel, &NoResources).into_iter().find(|v| v.span.start == 9).unwrap().html;
-        let toc = &piece(0..0);
-        assert!(toc.contains("class=\"w toc\" contenteditable=\"false\" data-ws=\"0\" data-we=\"5\""), "{toc}");
-        assert!(toc.contains("<span class=\"toc-title\">Contents</span>"), "{toc}");
-        assert!(toc.contains("data-toc=\"0\" style=\"padding-left:0em\">Intro</span>"), "{toc}");
-        assert!(toc.contains("data-toc=\"1\" style=\"padding-left:1.2em\">Scope &amp; aims</span>"), "{toc}");
-        assert!(!toc.contains("[TOC]"));
-        let near = piece(10..10);
-        assert!(near.contains("[TOC]") && !near.contains("toc-item"), "{near}");
-        let none = render("x\n\n[TOC]", &parse("x\n\n[TOC]"), 0..0, &NoResources);
-        assert!(none.last().unwrap().html.contains("Headings appear here."));
     }
 
     #[test]

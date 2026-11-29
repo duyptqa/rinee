@@ -349,8 +349,6 @@ fn styles(lang: &str, font: &str, size: u32) -> String {
 #[derive(Clone, Copy, Default)]
 struct Context {
     quote: bool,
-    /// Set by `<p align="…">`.
-    align: Option<Align>,
     footnote: bool,
     /// How deep in lists.
     depth: usize,
@@ -369,9 +367,6 @@ struct Fmt {
     strike: bool,
     color: Option<String>,
     highlight: bool,
-    underline: bool,
-    /// A key: framed.
-    boxed: bool,
     shade: Option<String>,
     /// `subscript` or `superscript`.
     vert: Option<&'static str>,
@@ -442,9 +437,7 @@ impl<'a> Writer<'a> {
     fn collect(&mut self, blocks: &'a [Block]) {
         for b in blocks {
             match &b.kind {
-                BlockKind::Container { blocks, .. } | BlockKind::Quote(blocks) | BlockKind::Aligned { blocks, .. } => {
-                    self.collect(blocks)
-                }
+                BlockKind::Container { blocks, .. } | BlockKind::Quote(blocks) => self.collect(blocks),
                 BlockKind::List(l) => {
                     for it in &l.items {
                         self.collect(&it.blocks);
@@ -587,13 +580,9 @@ impl<'a> Writer<'a> {
         };
         match &b.kind {
             BlockKind::Paragraph(inl) => self.paragraph(style, inl, cx),
-            BlockKind::Heading { level, content, align, .. } => {
+            BlockKind::Heading { level, content, .. } => {
                 let style = format!("Heading{}", level.clamp(&1, &6));
-                let jc = match align {
-                    Align::None => String::new(),
-                    a => format!("<w:jc w:val=\"{}\"/>", a.name()),
-                };
-                let _ = write!(self.body, "<w:p><w:pPr><w:pStyle w:val=\"{style}\"/>{jc}</w:pPr>");
+                let _ = write!(self.body, "<w:p><w:pPr><w:pStyle w:val=\"{style}\"/></w:pPr>");
                 // A hidden bookmark, for `#anchor` links to go to.
                 let id = b.span.start;
                 let _ = write!(self.body, "<w:bookmarkStart w:id=\"{id}\" w:name=\"{}\"/>", bookmark(id));
@@ -647,8 +636,6 @@ impl<'a> Writer<'a> {
                 self.body.push_str("</w:p>");
             }
             BlockKind::Quote(inner) => self.blocks(inner, Context { quote: true, ..cx }),
-            BlockKind::Aligned { align: Align::None, blocks } => self.blocks(blocks, cx),
-            BlockKind::Aligned { align, blocks } => self.blocks(blocks, Context { align: Some(*align), ..cx }),
             BlockKind::Container { kind, title, blocks, .. } => {
                 // Named as in the PDF: "Theorem 2 (Title)", "Tip: Title". A
                 // callout is a one-cell table, ruled at the left and tinted,
@@ -778,8 +765,6 @@ impl<'a> Writer<'a> {
                  w:color=\"D0D7DE\"/></w:pBdr></w:pPr></w:p>",
             ),
             BlockKind::PageBreak => self.body.push_str("<w:p><w:r><w:br w:type=\"page\"/></w:r></w:p>"),
-            BlockKind::Contents => self.toc(self.doc),
-            BlockKind::LinkDef { .. } | BlockKind::Comment => {}
             BlockKind::FootnoteDef { .. } => {}
         }
     }
@@ -824,7 +809,7 @@ impl<'a> Writer<'a> {
         let mut rows: Vec<&[Cell]> = vec![&t.header];
         rows.extend(t.rows.iter().map(Vec::as_slice));
         for (r, row) in rows.iter().enumerate() {
-            let head = r == 0 && !t.headless;
+            let head = r == 0;
             self.body.push_str("<w:tr>");
             if head {
                 self.body.push_str("<w:trPr><w:tblHeader/></w:trPr>");
@@ -984,10 +969,7 @@ impl<'a> Writer<'a> {
             f2
         };
         // Formulas, pictures and notes stand as objects before what follows.
-        if matches!(
-            i.kind,
-            InlineKind::Math { .. } | InlineKind::Image { .. } | InlineKind::Note { .. } | InlineKind::FootnoteRef(_)
-        ) {
+        if matches!(i.kind, InlineKind::Math { .. } | InlineKind::Image { .. } | InlineKind::FootnoteRef(_)) {
             self.quoter.skip(Some('\u{FFFC}'));
         }
         match &i.kind {
@@ -1000,11 +982,6 @@ impl<'a> Writer<'a> {
                 self.quoter.skip(Some(*c));
                 run(&mut self.body, &c.to_string(), fmt);
             }
-            InlineKind::Emoji(e) => {
-                self.quoter.skip(e.chars().next_back());
-                run(&mut self.body, e, fmt);
-            }
-            InlineKind::Comment | InlineKind::Anchor(_) | InlineKind::Tag => {}
             InlineKind::SoftBreak => {
                 self.quoter.skip(Some(' '));
                 run(&mut self.body, " ", fmt);
@@ -1025,8 +1002,6 @@ impl<'a> Writer<'a> {
             InlineKind::Strong(c) => self.inlines(c, &with(&|f| f.bold = true)),
             InlineKind::Strike(c) => self.inlines(c, &with(&|f| f.strike = true)),
             InlineKind::Highlight(c) => self.inlines(c, &with(&|f| f.highlight = true)),
-            InlineKind::Underline(c) => self.inlines(c, &with(&|f| f.underline = true)),
-            InlineKind::Kbd(c) => self.inlines(c, &with(&|f| f.boxed = true)),
             InlineKind::Sub(c) => self.inlines(c, &with(&|f| f.vert = Some("subscript"))),
             InlineKind::Sup(c) => self.inlines(c, &with(&|f| f.vert = Some("superscript"))),
             InlineKind::Color { color, background, children } => {
@@ -1072,13 +1047,6 @@ impl<'a> Writer<'a> {
                 self.quoter.skip(text.chars().last());
                 run(&mut self.body, &text, fmt);
             }
-            // Word has no footnotes in footnotes: one there is left out.
-            InlineKind::Note { content, .. } if !self.in_note => {
-                self.in_note = true;
-                self.footnote(&[Block { kind: BlockKind::Paragraph(content.clone()), span: i.span.clone() }]);
-                self.in_note = false;
-            }
-            InlineKind::Note { .. } => {}
             InlineKind::FootnoteRef(id) => {
                 if let Some(blocks) = self.defs.get(id.as_str()).copied()
                     && !self.in_note
@@ -1148,9 +1116,6 @@ fn paragraph_props(style: Option<&str>, cx: Context, keep_next: bool) -> String 
         // box hanging where the bullet would.
         let hang = if cx.task.is_some() { " w:hanging=\"360\"" } else { "" };
         let _ = write!(ppr, "<w:ind w:left=\"{}\"{hang}/>", 720 * cx.depth);
-    }
-    if let Some(a) = cx.align {
-        let _ = write!(ppr, "<w:jc w:val=\"{}\"/>", a.name());
     }
     ppr
 }
@@ -1229,13 +1194,6 @@ fn run(out: &mut String, text: &str, fmt: &Fmt) {
     }
     if fmt.highlight {
         props.push_str("<w:highlight w:val=\"yellow\"/>");
-    }
-    // After the highlight and before the shading, as Word's schema orders them.
-    if fmt.underline {
-        props.push_str("<w:u w:val=\"single\"/>");
-    }
-    if fmt.boxed {
-        props.push_str("<w:bdr w:val=\"single\" w:sz=\"4\" w:space=\"1\" w:color=\"A0A0A0\"/>");
     }
     if let Some(c) = &fmt.shade {
         let _ = write!(props, "<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"{c}\"/>");
@@ -1407,11 +1365,7 @@ mod tests {
 
     #[test]
     fn headings_paragraphs_and_formatting() {
-        let h = document("<h1 align=\"center\">App</h1>");
-        assert!(h.contains("<w:pStyle w:val=\"Heading1\"/><w:jc w:val=\"center\"/></w:pPr>"), "{h}");
-        assert!(document("<p>Hi</p>").contains("<w:p><w:r><w:t xml:space=\"preserve\">Hi"));
-        let c = document("<div align=\"center\">\n\nHi\n\n</div>");
-        assert!(c.contains("<w:p><w:pPr><w:jc w:val=\"center\"/></w:pPr><w:r><w:t xml:space=\"preserve\">Hi"), "{c}");
+        assert!(document("Hi").contains("<w:p><w:r><w:t xml:space=\"preserve\">Hi"));
         let d = document(
             "---\ntitle: Q4 <Plan>\nauthor: Me\n---\n# Goals\n\nShip **bold** *it* `x<y` ==now==, {red}red{/}.\n\nSee @sec-g.\n\n## Next {#sec-g}\n",
         );
@@ -1439,7 +1393,7 @@ mod tests {
         let s = document("API\n: Interface.");
         assert!(s.contains("<w:p><w:pPr><w:keepNext/><w:spacing w:after=\"40\"/></w:pPr><w:r><w:rPr><w:b/><w:bCs/></w:rPr><w:t xml:space=\"preserve\">API</w:t></w:r></w:p>"), "{s}");
         assert!(s.contains("<w:p><w:pPr><w:ind w:left=\"720\"/></w:pPr><w:r><w:t xml:space=\"preserve\">Interface.</w:t></w:r></w:p>"), "{s}");
-        let n = part_of("Fast^[In *tests*.] code.", "word/footnotes.xml");
+        let n = part_of("Fast[^t] code.\n\n[^t]: In *tests*.", "word/footnotes.xml");
         assert!(n.contains("<w:footnote w:id=\"1\">"), "{n}");
         assert!(n.contains("<w:rPr><w:i/><w:iCs/></w:rPr><w:t xml:space=\"preserve\">tests</w:t>"), "{n}");
         let s = document("H~2~O, m^2^");
@@ -1507,7 +1461,7 @@ mod tests {
 
     #[test]
     fn tables_are_word_tables() {
-        let md = "| A | B | C |\n|:--|:-:|--:|\n| 1 | < | {bg:yellow}x{/} |\n| 2 | 3 | 4 |\n| ^ | 5 | 6 |\n: Speeds {#tbl-s}\n";
+        let md = "| A | B | C |\n|---|:-:|--:|\n| 1 | < | {bg:yellow}x{/} |\n| 2 | 3 | 4 |\n| ^ | 5 | 6 |\n: Speeds {#tbl-s}\n";
         let d = document(md);
         assert!(d.contains("<w:pStyle w:val=\"Caption\"/><w:keepNext/><w:jc w:val=\"center\"/></w:pPr><w:r><w:rPr><w:b/><w:bCs/></w:rPr><w:t xml:space=\"preserve\">Table 1: </w:t></w:r><w:r><w:t xml:space=\"preserve\">Speeds"), "{d}");
         // Columns as wide as their text, the table centered as in the PDF.
@@ -1578,27 +1532,6 @@ mod tests {
         // As the PDF: sizes beyond 6 to 24pt are ignored.
         let plain = styles("---\nfontsize: 40pt\n---\nx");
         assert!(plain.contains("w:ascii=\"Calibri\"") && plain.contains("<w:sz w:val=\"22\"/>"), "{plain}");
-    }
-
-    #[test]
-    fn emoji_shortcodes_become_emoji() {
-        let c = document("A\n\n<!-- secret -->\n\nB <!-- secret --> C\n");
-        assert!(!c.contains("secret") && !c.contains("B  C") && !c.contains("> C<"), "{c}");
-        let k = document("<kbd>S</kbd>\n");
-        assert!(k.contains("<w:bdr w:val=\"single\" w:sz=\"4\" w:space=\"1\" w:color=\"A0A0A0\"/>"), "{k}");
-        let u = document("<u>Under</u> <mark>both <ins>x</ins></mark>\n");
-        assert!(u.contains("<w:rPr><w:u w:val=\"single\"/></w:rPr><w:t xml:space=\"preserve\">Under</w:t>"), "{u}");
-        assert!(u.contains("<w:highlight w:val=\"yellow\"/><w:u w:val=\"single\"/>"), "{u}");
-        let d = document("Shipped :tada:\n");
-        assert!(d.contains("<w:t xml:space=\"preserve\">🎉</w:t>") && !d.contains(":tada:"), "{d}");
-    }
-
-    #[test]
-    fn toc_lines_become_tables_of_contents() {
-        let d = document("# Intro\n\n[TOC]\n\n## Sub\n");
-        let toc = d.find("<w:sdt>").expect(&d);
-        assert!(d.find("Heading1").unwrap() < toc && toc < d.find("Heading2").unwrap(), "{d}");
-        assert!(!d.contains("[TOC]"), "{d}");
     }
 
     #[test]
@@ -1702,8 +1635,8 @@ mod tests {
             "{listed}"
         );
         assert!(d.contains("<w:t xml:space=\"preserve\">Proof</w:t></w:r></w:p>"), "{d}");
-        // A `<details>` is headed by its summary alone.
-        let folded = document("<details>\n<summary>More</summary>\n\nText.\n</details>");
+        // A `details` box is headed by its title alone.
+        let folded = document("::: details More\nText.\n:::");
         assert!(
             folded.contains("<w:t xml:space=\"preserve\">More</w:t></w:r></w:p>") && !folded.contains(">Details<"),
             "{folded}"
@@ -1772,7 +1705,7 @@ mod tests {
 
     #[test]
     fn formulas_become_equations() {
-        let files = unzip(&to_docx_with(&parse("Let $x$ and $bad$.\n\n$$ y $$\n\n$$ z $$ {#eq-z}\n"), &Fake));
+        let files = unzip(&to_docx_with(&parse("Let $x$ and $bad$.\n\n$$\ny\n$$\n\n$$\nz\n$$ {#eq-z}\n"), &Fake));
         let d = &files.iter().find(|(n, _)| n == "word/document.xml").unwrap().1;
         assert!(d.contains("xmlns:m=\"http://schemas.openxmlformats.org/officeDocument/2006/math\""), "{d}");
         assert!(d.contains("<w:t xml:space=\"preserve\">Let </w:t></w:r><m:oMath>xfalse</m:oMath><w:r>"), "{d}");
@@ -1791,7 +1724,7 @@ mod tests {
 
     #[test]
     fn page_breaks() {
-        let d = document("Cover\n\n\\pagebreak\n\nNext");
+        let d = document("Cover\n\n\\newpage\n\nNext");
         assert!(d.contains("Cover</w:t></w:r></w:p><w:p><w:r><w:br w:type=\"page\"/></w:r></w:p><w:p>"), "{d}");
     }
 }
