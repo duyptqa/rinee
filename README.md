@@ -29,10 +29,10 @@ the compiler that reads it.
 | Color | `{red}text{/}` (a CSS color name) or `{#e03e3e}…{/}` (`#rrggbb`, or `#rrggbbaa`) |
 | Background | `{bg:yellow}text{/}` (same color forms) |
 | Code | `` `code` ``; blocks between lines of three or more backticks, the language after the opening ones |
-| Math | `$x^2$` inline (`\$` writes a dollar sign); a block is `$$` on a line, the formula on one line or several, then `$$`, numbered with `$$ {#eq-label}`. Formulas are written in Rin math, which reads the way it looks (`x^2`, `a/b`, `@alpha`, `@sqrt(x)`; the full syntax is in [`rinc/spec/math.md`](rinc/spec/math.md)). The editor shows a formula as its source; one that doesn't parse is underlined in red and its tooltip says why. **Format › Convert LaTeX Math** rewrites LaTeX formulas as Rin math — the selected ones, the one at the caret, or all — including `\frac`, `\sqrt[n]`, `\mathbb`, `\text`, `\left…\right`, matrices, `cases` and `aligned`; commands it doesn't know are left as written and named |
+| Math | `$x^2$` inline (`\$` writes a dollar sign); a block is `$$` on a line, the formula on one line or several, then `$$`, numbered with `$$ {#eq-label}`. Formulas are written in Rin math, which reads the way it looks (`x^2`, `a/b`, `@alpha`, `@sqrt(x)`; the full syntax is in [`rinc/spec/math.md`](rinc/spec/math.md)). The editor shows a formula typeset as the PDF sets it, and its source while the caret is in it; one that doesn't parse stays as its source, underlined in red, and its tooltip says why. |
 | Labels and references | `{#label}` after a heading, caption or closing `$$`; `@label` to refer to it |
 | Links | `[text](url)` or `[text](url "title")`; `<https://…>` or `<name@example.com>` for an address shown as itself. A bare address is text |
-| Links to headings | `[see the plan](#next-steps)` goes to `## Next steps` (its words, lower case, hyphens for spaces, `-1` for a repeat) or to the heading labelled `{#next-steps}`; ⌘-click follows it, and HTML and PDF exports link to it. Typing `](#` suggests the headings. A link to no heading is underlined in red, so renaming a heading shows the links it breaks |
+| Links to headings | `[see the plan](#next-steps)` goes to `## Next steps` (its words, lower case, hyphens for spaces, `-1` for a repeat) or to the heading labelled `{#next-steps}`; ⌘-click follows it, and the PDF links to it. Typing `](#` suggests the headings. A link to no heading is underlined in red, so renaming a heading shows the links it breaks |
 | Lists | `- item` or `1. item`; `- [ ] todo`, `- [x] done`; an item's further lines indented to its text |
 | Quotes | `> ` before every line |
 | Tables | rows between `\|`s, a `---`, `:-:` or `--:` row under the header (left, center, right); every row as wide; `<` merges a cell into its left neighbor, `^` into the one above; `: Caption {#tbl-x}` on the line after |
@@ -42,26 +42,25 @@ the compiler that reads it.
 | Definition lists | A term on its own line, then `: ` and its definition right under it (several may follow); further lines indented 4 spaces |
 | Footnotes | `[^id]` in text, `[^id]: …` anywhere, further lines indented 4 spaces; away from the caret the reference reads as its number, as in the PDF, and shows the note on hover; one with no note is underlined in red (the PDF would drop it) |
 | Line breaks | `\` at a line's end |
-| Rules, page breaks | `---`; `\newpage` on a line of its own starts a new page in the PDF and Word file (the editor shows a dashed line) |
+| Rules, page breaks | `---`; `\newpage` on a line of its own starts a new page in the PDF (the editor shows a dashed line) |
 
 Blocks start at the start of a line: an indented line belongs to the list
 item, definition or footnote above it, or continues the paragraph. Text that
 isn't a color (`{hello}`) stays literal, and `\` before any punctuation writes
-it as itself. Straight quotes become curly in the PDF, Word and HTML exports
-and rich copies, as the document's language writes them; `\"` keeps one
-straight. Nothing inside code or math is interpreted.
+it as itself. Straight quotes become curly in the PDF, as the document's
+language writes them; `\"` keeps one straight. Nothing inside code or math
+is interpreted.
 
 Front matter values are taken as written. Keys: `title`, `subtitle`, `author`, `date`, `abstract` (a
 summary set under the title, headed "Abstract" in the document's language), `toc` (`true` for a
 table of contents), `numbering` (`true` to number headings, which are unnumbered otherwise; numbers count from the
 biggest heading used, so a document of `##` headings starts at 1),
 `paper` (`a4`, `letter`, …), `lang` (e.g. `de`: references then read
-"Tabelle 1" in the editor, the PDF and HTML alike), `font` (a font family's name: for the PDF, from a
+"Tabelle 1" in the editor and the PDF alike), `font` (a font family's name: for the PDF, from a
 `fonts` folder beside the document or the fonts installed; the export fails, saying why, if it isn't found,
 its license forbids embedding, or it lacks a face the document uses, such as bold for headings), `fontsize` (e.g. `11pt`), `bibliography` (a BibTeX `.bib` or
-Hayagriva `.yml` file beside the document: `@key` then cites its entry in the
-Typst export, and reads `@key` elsewhere), `citation-style` (`apa`,
-`chicago-author-date`, `mla`, … or a `.csl` file, for the Typst export).
+Hayagriva `.yml` file beside the document: an `@key` matching no label then names
+one of its entries, and reads `@key` in the PDF for now).
 
 ```rin
 ---
@@ -111,31 +110,26 @@ By @thm-conv and @eq-geom, the series converges.
 - **F8** (View › Focus Mode) fades everything but the paragraph you are writing; **F9** (Typewriter Mode) keeps the line you type at the middle of the window.
 - rinee follows the system's accessibility settings: with **Increase Contrast** on, faint text and lines are drawn stronger, and with **Reduce Motion** on, Focus Mode dims without fading, and in Windows' **High Contrast** themes the picked item, toggles that are on and highlighted text keep showing.  Its own controls are labeled for screen readers, and an image's alt text (`![this text](…)`) is what a screen reader says for it in exported PDF, Word and HTML.
 - Spelling is checked as you type (not in code, math or front matter); **View › Check Spelling** turns it off.
-- **⌥⌘C** (Edit › Copy as Rich Text) copies the selection, or the whole document, as formatted text to paste into an email or a word processor, with the same numbers and code colors as the PDF. Images come along; math is pasted as its source. **Edit › Copy as HTML Code** copies the same as HTML source, for a website or blog, with images at their own paths.
-- Pasting formatted text, from a web page, an email or Google Docs, turns it into Rin: headings, lists, definition lists, quotes, links, images, tables, code and emphasis (underline, which Rin lacks, becomes plain text, and keys become code). Formulas from Wikipedia, MathJax or KaTeX pages become Rin math, and so does LaTeX in pasted text, such as an AI chat's `\( … \)` and `\[ … \]` (code is left alone). Inside a code block, math or a table it pastes as plain text, and so does code copied from a code editor. Copies from rinee paste back as their Rin source. **⇧⌘V** (Edit › Paste as Plain Text) pastes just the text.
-- **File › Export HTML…** saves the document as a single web page, formulas as their source. Image paths are rewritten to point from wherever you save it, and `toc: true` adds a linked table of contents as in the PDF.
+- Pasting inserts the clipboard's text as it is, without its formatting.
 - The **Insert** menu adds tables, math and code blocks, footnotes, callouts and theorem-like environments, with the caret placed inside. **Insert › Document Info** starts the file with a title, author and today's date.
 - Typing a link's address (`[text](`) suggests the documents in this one's folder and below, and an image's (`![alt](`) the pictures there, written as the link needs them.
 - **⌘⇧P** (File › Quick Open…) finds a document under the Files panel's folder, or this one's, by a few letters of its name or path: **↑/↓** pick, **Enter** opens it.
 - **Emoji:** type `:` and a few letters of a GitHub shortcode (`:tada`) to pick from matching emoji; **Enter** puts the emoji itself in the text.
-- **File › Rename…** renames the document in its folder (type a name without an extension to keep its own); unsaved changes stay unsaved, and Open Recent follows it.
+- **File › Rename…** renames the document in its folder (it stays a `.rin` file); unsaved changes stay unsaved, and Open Recent follows it.
 - **⌘⌥⇧F** (Edit › Find in Folder…) finds text in every document under the Files panel's folder, or this one's: each line found is listed with its document and line number, and **Enter** opens it with the text selected. With nothing selected it shows the last search again.
 - **⌘⇧F**, or the sidebar button at the left of the status bar, shows the Files panel: the folders and documents in this one's folder (click a folder to open it), to switch between documents; right-click one to open it in a new window, rename it or show it in Finder, or a folder to make a new document in it; **+ New Document** at its foot makes an untitled one there and opens it to be named (unsaved changes are asked about first; a document open in another window comes forward). From the keyboard (**⌥⇧Tab** from the document reaches it), **↑/↓**, **Home** and **End** move through it, **→/←** open and close a folder, and **Enter** opens a document.
 - **⌘⇧O** shows the outline; drag an entry to move its section, or move through it with **↑/↓** and **Enter**. Drag a sidebar's edge to widen or narrow it (double-click the edge for the usual width), or all the way left to hide it; the width is kept for next time. Sections, figures, tables and equations are numbered as in the PDF, and references read as what they point to ("Table 2"). A reference to a missing label is underlined in red. Typing **@** suggests the document's labels: **↑/↓** pick, **Enter** or **Tab** takes one.
 - Typing a language after a code fence (```` ```ru ````) suggests the ones rinee highlights.
-- Code blocks are highlighted for Rust, Python, JavaScript/TypeScript, C-family languages, Go, Java, shell, SQL, R, MATLAB/Octave, Julia, JSON, Mermaid, YAML and TOML, in the editor and in HTML and rich copies.
-- Paste a screenshot, drop image files or use **Insert › Image…** (⇧⌘I) to add figures. They are stored in an `assets` folder next to the document (files already beside it are linked in place). Dropping a Rin or Markdown file opens it.
+- Code blocks are highlighted for Rust, Python, JavaScript/TypeScript, C-family languages, Go, Java, shell, SQL, R, MATLAB/Octave, Julia, JSON, Mermaid, YAML and TOML, in the editor.
+- Paste a screenshot, drop image files or use **Insert › Image…** (⇧⌘I) to add figures. They are stored in an `assets` folder next to the document (files already beside it are linked in place). Dropping a `.rin` document opens it.
 - **⌘P** prints the document as its PDF, so the pages match the export.
-- **File › Export Markdown…** saves the document as Markdown other tools read, such as GitHub: highlights, colors, sub- and superscripts become HTML tags, callouts GitHub alerts, theorems numbered quotes, references their text ("Figure 1"), and captions numbered lines; `toc: true` writes a linked contents list after the front matter. Formulas become LaTeX as GitHub reads it (inline as ``$`…`$``, displayed as `math` code blocks, numbered with `\tag`); one with an error stays as written.
-- **File › Export Typst…** saves the document as Typst source, to carry on in Typst; save it beside the document so its images and bibliography are found.
-- **⌘⇧E** exports to PDF; **⌘⌥E** exports again to the same file without asking. The PDF is set in STIX Two Text and Noto Sans Mono, its formulas in STIX Two Math, with Noto Serif CJK (Japanese forms) for Chinese, Japanese and Korean; rinee embeds them. They cover Latin (Vietnamese included), Greek, Cyrillic and CJK; a character none has shows as a box. Figures show their PNG or JPEG image, found beside the document, at their set `width` or `height` (other images show their path). The front matter's `font` sets the text instead of STIX Two Text (see above), and `fontsize`, `lang`, `abstract` and `toc` are followed as in Word. Formulas are typeset, in STIX Two Math whatever `font` says; one with an error is set as written. The bibliography isn't yet: citations read `@key`.
-- **File › Export Word…** saves a `.docx` with Word's own heading, list, quote, caption and footnote styles, so its navigation pane and table of contents work (`toc: true` puts one after the title, its entries linked; Word adds the page numbers when you update it; pages are numbered at the foot, as in the PDF): numbering, references, theorems and callouts, tables (merged and shaded cells included), links to pages and to headings, and footnotes come through. Formulas are written as their source; PNG, JPEG and GIF images from the document's folder are embedded at their set width (SVG, WebP and web images are written as their alt text).
+- **⌘⇧E** exports to PDF; **⌘⌥E** exports again to the same file without asking. The PDF is set in STIX Two Text and Noto Sans Mono, its formulas in STIX Two Math, with Noto Serif CJK (Japanese forms) for Chinese, Japanese and Korean; rinee embeds them. They cover Latin (Vietnamese included), Greek, Cyrillic and CJK; a character none has shows as a box. Figures show their PNG or JPEG image, found beside the document, at their set `width` or `height` (other images show their path). The front matter's `font` sets the text instead of STIX Two Text (see above), and `fontsize`, `lang`, `abstract` and `toc` are followed. Formulas are typeset, in STIX Two Math whatever `font` says; one with an error is set as written. The bibliography isn't yet: citations read `@key`.
 - Saving or exporting a document that has no file yet offers its `title`, or else its first heading, as the file name.
-- New documents are saved as `.rin` files. `.md`, `.markdown` and `.txt` files open as Rin and keep their extension when saved: Markdown written the way Rin writes it reads the same, and what Rin doesn't read (HTML, `_emphasis_`, `*` bullets, setext headings, …) shows as text.
+- rinee opens and saves Rin documents, `.rin` files, and no other kind.
 - **File › Auto Save** saves a document that already has a file after each pause in typing. It is off until you turn it on.
 - Unsaved work is kept aside as you type. If rinee closes without saving, it offers to restore that work at the next launch.
 - If another program changes the open file, rinee reloads it when there are no unsaved changes. Otherwise saving asks before replacing the other version.
-- Documents up to 20 MB open; a larger file (a log, a data dump) is refused with its size rather than hanging the editor. Files saved in older encodings (Windows-1252, or UTF-16 with a byte order mark) open too; rinee saves them as UTF-8. A file whose lines end Windows-style (`\r\n`) keeps them when saved, and one starting with a UTF-8 byte order mark keeps the mark, so editing it doesn't change every line.
+- Documents up to 20 MB open; a larger file (a log, a data dump) is refused with its size rather than hanging the editor. Documents are UTF-8 text: rinee refuses a file in another encoding, reads `\r\n` line endings as `\n`, and saves UTF-8 with `\n` line endings and no byte order mark.
 - **File › Show in Finder** shows the document's file in its folder; **File › Revert to Saved** drops the unsaved changes, after asking.
 - **File › Open Recent** lists the last ten documents. The window reopens at its last size and position.
 - **⌘⇧N** (File › New Window) opens another window. A file you open (File › Open, Open Recent, from Finder, or dropped on the window) goes into the current window only while it holds a blank untitled document; otherwise it gets a window of its own, and a file that is already open brings its window forward. Each window keeps its own unsaved work, and Quit asks about each.
@@ -159,7 +153,7 @@ Without the Tauri CLI, run `trunk serve` in one terminal and
 Export from the command line:
 
 ```sh
-cargo run --release -p rinee-core --example pdf -- report.md report.pdf
+cargo run --release -p rinee-core --example pdf -- report.rin report.pdf
 ```
 
 ## Layout
@@ -167,7 +161,7 @@ cargo run --release -p rinee-core --example pdf -- report.md report.pdf
 | Crate | Role |
 |---|---|
 | `rinc` | The Rin compiler: reads Rin into a syntax tree that keeps where each part came from. No dependencies. |
-| `rinee-core` | Editing operations, live-view renderer, Typst and PDF export, on rinc's tree. Pure Rust, no I/O. |
+| `rinee-core` | Editing operations, live-view renderer and PDF export, on rinc's tree. Pure Rust, no I/O. |
 | `rinpdf` | Writes PDFs in the standard PDF fonts from a document model of its own, which rinee-core lowers Rin to. No dependencies. |
 | `rinee-ui` (root) | The editing surface: a Leptos app compiled to WebAssembly. |
 | `src-tauri` | The desktop app: files, menus, dialogs, export. |

@@ -1,23 +1,17 @@
-//! rinee-core: the document model, editing engine and Typst export. Documents
+//! rinee-core: the document model, editing engine and PDF export. Documents
 //! are written in Rin, which rinc parses.
 
 pub mod ast;
 pub mod buffer;
 pub mod color;
-pub mod docx;
 pub mod edit;
 pub mod emoji;
-pub mod export;
 pub mod find;
 pub mod highlight;
 pub mod html;
-pub mod latex;
 pub mod locale;
-pub mod markdown;
 pub mod math;
-pub mod omml;
 pub mod outline;
-pub mod paste;
 pub mod pdf;
 pub mod quick_open;
 pub mod quotes;
@@ -25,15 +19,13 @@ pub mod refs;
 pub mod rin;
 pub mod starters;
 pub mod templates;
-pub mod typst;
 
 pub use buffer::{Buffer, EditKind, Selection};
 pub use color::Color;
 pub use rin::parse;
-pub use typst::{to_typst, to_typst_with};
 
 /// A document showing Rin, for the Help menu.
-pub const GUIDE: &str = include_str!("guide.md");
+pub const GUIDE: &str = include_str!("guide.rin");
 
 #[cfg(test)]
 mod guide_tests {

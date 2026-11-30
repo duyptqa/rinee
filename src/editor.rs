@@ -74,6 +74,10 @@ struct Search {
 /// Painting this many highlights is plenty; beyond it they only slow typing.
 const MAX_PAINTED_MATCHES: usize = 1000;
 
+/// How many typeset formulas the editor keeps. Past it they are let go,
+/// and those still shown are typeset again.
+const MATH_CACHE_LIMIT: usize = 2000;
+
 #[derive(Clone, Debug, PartialEq)]
 enum Res {
     Pending,
@@ -119,6 +123,8 @@ pub struct Editor {
     parsed_rev: Option<u64>,
     view: Vec<ViewBlock>,
     elems: Vec<Element>,
+    /// Formulas typeset, by their source and whether they are displayed.
+    math: HashMap<(String, bool), Res>,
     images: HashMap<String, Res>,
     /// Rendered pieces by (kind, source text, selection key).
     piece_cache: HashMap<PieceKey, String>,
@@ -150,9 +156,6 @@ pub struct Editor {
     /// The DOM selection as last read or set; a different one means a
     /// `selectionchange` is still on its way.
     dom_selection: std::cell::RefCell<Option<DomSelection>>,
-    /// HTML (empty for none) and plain text for the copy that `copy_rich`
-    /// triggers.
-    rich_copy: Option<(String, String)>,
     /// Whether typed brackets get their closer.
     pair_brackets: bool,
     /// What Ctrl+K last deleted, for Ctrl+Y.
@@ -162,7 +165,7 @@ pub struct Editor {
     dragging: Option<std::ops::Range<usize>>,
     /// Whether the caret's line is kept at the middle of the window.
     typewriter: bool,
-    /// Every block shows its Markdown, as if the caret were in it.
+    /// Every block shows its Rin source, as if the caret were in it.
     source_mode: bool,
     on_status: Option<Rc<dyn Fn(Status)>>,
     search: Option<Search>,
@@ -192,6 +195,7 @@ impl Editor {
                 parsed_rev: None,
                 view: Vec::new(),
                 elems: Vec::new(),
+                math: HashMap::new(),
                 images: HashMap::new(),
                 piece_cache: HashMap::new(),
                 numbering: refs::Numbering::default(),
@@ -207,7 +211,6 @@ impl Editor {
                 selection_resolved: false,
                 key_moved: false,
                 dom_selection: Default::default(),
-                rich_copy: None,
                 pair_brackets: true,
                 killed: String::new(),
                 dragging: None,
@@ -436,7 +439,7 @@ impl Editor {
         let _ = self.root.class_list().toggle_with_force("typewriter", on);
     }
 
-    /// Shows the Markdown of every block, formulas and tables as their
+    /// Shows the Rin source of every block, formulas and tables as their
     /// source, or only around the caret again.
     pub fn set_source_mode(&mut self, on: bool) {
         if self.source_mode != on {
@@ -470,16 +473,6 @@ impl Editor {
     }
 
     /// Moves the lines holding the selection up or down one line.
-    /// Pastes `text` as it is, whatever formatting it was copied with.
-    pub fn paste_text(&mut self, text: &str) {
-        self.sync_selection();
-        if !text.is_empty() {
-            edit::paste(&mut self.buf, text);
-            self.after_edit();
-        }
-        self.focus();
-    }
-
     pub fn move_lines(&mut self, up: bool) {
         self.sync_selection();
         if edit::move_lines(&mut self.buf, up) {
@@ -536,18 +529,6 @@ impl Editor {
             TableOp::Align(a) => edit::align_column(&mut self.buf, &self.doc, a),
         };
         if done {
-            self.after_edit();
-        }
-        self.focus();
-        done
-    }
-
-    /// Rewrites LaTeX formulas as Rin math (see `edit::convert_latex_math`).
-    pub fn convert_latex_math(&mut self) -> (usize, Vec<String>) {
-        self.sync_selection();
-        self.parse();
-        let done = edit::convert_latex_math(&mut self.buf, &self.doc);
-        if done.0 > 0 {
             self.after_edit();
         }
         self.focus();
@@ -766,8 +747,10 @@ impl Editor {
     fn render(&mut self) -> bool {
         self.parse();
         let lookup = Lookup {
+            math: &self.math,
             images: &self.images,
             numbering: &self.numbering,
+            missing_math: Default::default(),
             missing_images: Default::default(),
             anchors: &self.anchors,
         };
@@ -795,6 +778,7 @@ impl Editor {
             new_view.push(ViewBlock { span: piece.span.clone(), html });
         }
         self.piece_cache = cache;
+        let missing_math = lookup.missing_math.into_inner();
         let missing_images = lookup.missing_images.into_inner();
 
         let old = &self.view;
@@ -848,15 +832,45 @@ impl Editor {
         self.view = new_view;
         // An empty document shows a placeholder.
         let _ = self.root.toggle_attribute_with_force("data-empty", self.buf.text().is_empty());
-        self.fetch(missing_images);
+        self.fetch(missing_math, missing_images);
         self.paint_search();
         changed
     }
 
-    /// Requests images the view is waiting for.
-    fn fetch(&mut self, images: Vec<String>) {
+    /// Requests the formulas and images the view is waiting for.
+    fn fetch(&mut self, math: Vec<(String, bool)>, images: Vec<String>) {
         if !tauri::available() {
             return;
+        }
+        if self.math.len() + math.len() > MATH_CACHE_LIMIT {
+            // Mostly formulas typed on the way to the ones shown now.
+            self.math.retain(|_, r| matches!(r, Res::Pending));
+        }
+        for key in math {
+            if self.math.contains_key(&key) {
+                continue;
+            }
+            self.math.insert(key.clone(), Res::Pending);
+            let me = self.me.clone();
+            wasm_bindgen_futures::spawn_local(async move {
+                #[derive(Serialize)]
+                struct Args<'a> {
+                    math: &'a str,
+                    display: bool,
+                }
+                let r: Result<Option<String>, String> =
+                    tauri::invoke("render_math", &Args { math: &key.0, display: key.1 }).await;
+                if let Some(ed) = me.upgrade() {
+                    let mut ed = ed.borrow_mut();
+                    // One the PDF sets as written shows as its source.
+                    let typeset = r.ok().flatten();
+                    let shown = typeset.is_some();
+                    ed.math.insert(key, typeset.map_or_else(|| Res::Failed(String::new()), Res::Ready));
+                    if shown {
+                        ed.refresh();
+                    }
+                }
+            });
         }
         for url in images {
             if self.images.contains_key(&url) {
@@ -1429,66 +1443,7 @@ impl Editor {
         self.buf.text()[self.buf.selection().range()].to_owned()
     }
 
-    /// Copies the selection, or the whole document, as formatted text.
-    /// When the webview won't copy (WebKit only copies in a user gesture,
-    /// which a menu command sent to the page isn't), gives back the HTML
-    /// and text to put on the clipboard another way. With `as_code`, the
-    /// HTML goes as plain text, its source (Copy as HTML Code), with
-    /// images at their own paths.
-    pub fn copy_rich(ed: &Handle, as_code: bool) -> Result<(), (String, String)> {
-        let root = {
-            let mut ed = ed.borrow_mut();
-            let range = {
-                ed.sync_selection();
-                ed.buf.selection().range()
-            };
-            ed.parse();
-            // Pasted elsewhere, a path from the document finds nothing:
-            // images go as the data the editor shows.
-            let images = |url: &str| match ed.images.get(url) {
-                Some(Res::Ready(src)) if !as_code => Some(src.clone()),
-                _ => None,
-            };
-            let (html, text) = if range.is_empty() {
-                (rinee_core::export::to_html_cited(&ed.doc, &Default::default(), &images), ed.buf.text().to_owned())
-            } else {
-                let text = ed.buf.text()[range.clone()].to_owned();
-                let part = rinee_core::parse(&text);
-                (
-                    rinee_core::export::to_html_part_cited(&ed.doc, range.start, &part, &Default::default(), &images),
-                    text,
-                )
-            };
-            ed.rich_copy = Some(if as_code { (String::new(), html) } else { (format!("{RINEE_HTML}{html}"), text) });
-            ed.root.clone()
-        };
-        // Copying fires the copy event, which needs the editor unborrowed.
-        let _ = root.focus();
-        let document: JsValue = web_sys::window().unwrap().document().unwrap().into();
-        let copied = js_sys::Reflect::get(&document, &"execCommand".into())
-            .ok()
-            .and_then(|f| f.dyn_into::<js_sys::Function>().ok())
-            .and_then(|f| f.call1(&document, &"copy".into()).ok())
-            .is_some_and(|r| r.is_truthy());
-        // Left over when the event never came.
-        match ed.borrow_mut().rich_copy.take() {
-            None if copied => Ok(()),
-            None => Err((String::new(), String::new())),
-            Some(left) => Err(left),
-        }
-    }
-
     fn on_copy(&mut self, e: &ClipboardEvent, cut: bool) {
-        if let Some((html, text)) = self.rich_copy.take() {
-            e.prevent_default();
-            if let Some(dt) = e.clipboard_data() {
-                if !html.is_empty() {
-                    let _ = dt.set_data("text/html", &html);
-                }
-                let _ = dt.set_data("text/plain", &text);
-            }
-            return;
-        }
         self.sync_selection();
         if self.buf.selection().is_empty() {
             return;
@@ -1551,65 +1506,17 @@ impl Editor {
             return;
         }
         self.sync_selection();
-        self.parse();
-        let html = data.get_data("text/html").unwrap_or_default();
-        let text = if edit::takes_formatting(&self.doc, self.buf.selection().range().start) {
-            let markdown = (!html.is_empty()).then(|| pasted_markdown(&html)).flatten();
-            // Plain text's LaTeX math, from an AI chat, say, in rinee's form.
-            markdown.or_else(|| rinee_core::paste::latex_text(&text)).unwrap_or(text)
-        } else {
-            text
-        };
         edit::paste(&mut self.buf, &text);
         self.after_edit();
     }
 }
 
-/// Marks HTML rinee put on the clipboard, whose plain text is the Markdown.
-const RINEE_HTML: &str = "<meta name=\"generator\" content=\"rinee\">";
-
-/// Markdown for pasted HTML that carries formatting; None when its plain
-/// text is the better paste.
-fn pasted_markdown(html: &str) -> Option<String> {
-    use rinee_core::paste;
-    // A template parses without running scripts or loading images.
-    let template: web_sys::HtmlTemplateElement =
-        web_sys::window()?.document()?.create_element("template").ok()?.dyn_into().ok()?;
-    template.set_inner_html(html);
-    let nodes = paste_nodes(&template.content());
-    let ours = nodes.iter().any(|n| {
-        matches!(n, paste::Node::Element { tag, attrs, .. }
-            if tag == "meta" && attrs.iter().any(|(k, v)| k == "content" && v == "rinee"))
-    });
-    if ours || !paste::has_formatting(&nodes) {
-        return None;
-    }
-    Some(paste::to_markdown(&nodes)).filter(|m| !m.trim().is_empty())
-}
-
-fn paste_nodes(parent: &web_sys::Node) -> Vec<rinee_core::paste::Node> {
-    use rinee_core::paste::Node;
-    const ATTRS: [&str; 11] =
-        ["href", "src", "alt", "start", "class", "style", "name", "content", "alttext", "encoding", "display"];
-    let list = parent.child_nodes();
-    (0..list.length())
-        .filter_map(|i| list.get(i))
-        .filter_map(|n| match n.node_type() {
-            web_sys::Node::TEXT_NODE => Some(Node::Text(n.text_content().unwrap_or_default())),
-            web_sys::Node::ELEMENT_NODE => {
-                let el: &web_sys::Element = n.unchecked_ref();
-                let attrs = ATTRS.iter().filter_map(|a| el.get_attribute(a).map(|v| ((*a).to_owned(), v))).collect();
-                Some(Node::Element { tag: el.local_name().to_lowercase(), attrs, children: paste_nodes(&n) })
-            }
-            _ => None,
-        })
-        .collect()
-}
-
 /// Looks up rendered resources, noting which are missing.
 struct Lookup<'a> {
+    math: &'a HashMap<(String, bool), Res>,
     images: &'a HashMap<String, Res>,
     numbering: &'a refs::Numbering,
+    missing_math: RefCell<Vec<(String, bool)>>,
     missing_images: RefCell<Vec<String>>,
     anchors: &'a std::collections::HashSet<String>,
 }
@@ -1640,9 +1547,23 @@ impl Resources for Lookup<'_> {
         }
     }
 
-    /// Formulas show as their source; one that doesn't parse says why.
+    /// A formula typeset as the PDF sets it, once the backend has.
+    fn math_svg(&self, math: &str, display: bool) -> Option<String> {
+        let key = (math.to_owned(), display);
+        match self.math.get(&key) {
+            Some(Res::Ready(svg)) => Some(svg.clone()),
+            Some(_) => None,
+            None => {
+                self.missing_math.borrow_mut().push(key);
+                None
+            }
+        }
+    }
+
+    /// A formula not typeset shows as its source; one that doesn't parse
+    /// says why.
     fn math_error(&self, math: &str, display: bool) -> Option<String> {
-        rinee_core::math::to_typst(math, display).err().map(|e| rinee_core::math::first_error(&e))
+        rinee_core::math::error(math, display)
     }
 
     fn image_error(&self, url: &str) -> Option<String> {

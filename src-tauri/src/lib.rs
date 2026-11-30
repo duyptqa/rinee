@@ -1,4 +1,3 @@
-mod docx;
 mod drop;
 mod files;
 mod fonts;
@@ -8,6 +7,7 @@ pub mod menu;
 mod print;
 mod recent;
 mod recovery;
+mod resources;
 mod search;
 mod theme;
 
@@ -54,6 +54,9 @@ fn read_file(path: String) -> Result<OpenedFile, String> {
 #[tauri::command]
 fn write_file(path: String, text: String, expected_modified: Option<u64>) -> Result<Option<u64>, String> {
     let path = Path::new(&path);
+    if let Some(e) = files::not_a_document(path) {
+        return Err(e);
+    }
     // Someone else changed the file since we read or wrote it: don't
     // overwrite their work unless asked again without `expected_modified`.
     if let Some(expected) = expected_modified
@@ -61,41 +64,8 @@ fn write_file(path: String, text: String, expected_modified: Option<u64>) -> Res
     {
         return Err(CHANGED_ON_DISK.to_owned());
     }
-    // The editor works in `\n`; a file that ended its lines in `\r\n` keeps
-    // doing so.
-    let mut text = if files::uses_crlf(path) { text.replace("\r\n", "\n").replace('\n', "\r\n") } else { text };
-    // So does one that began with a UTF-8 byte order mark.
-    if files::starts_with_bom(path) && !text.starts_with('\u{feff}') {
-        text.insert(0, '\u{feff}');
-    }
     files::write_atomic(path, text.as_bytes())?;
     Ok(files::modified_ms(path))
-}
-
-/// When a file was last modified, if it exists.
-/// The clipboard's text, for Paste as Plain Text: the webview can only
-/// read the clipboard in a paste event, which brings its formatting.
-#[tauri::command]
-fn clipboard_text<R: Runtime>(app: tauri::AppHandle<R>) -> Result<String, String> {
-    use tauri_plugin_clipboard_manager::ClipboardExt;
-    app.clipboard().read_text().map_err(|e| e.to_string())
-}
-
-/// Puts formatted text on the clipboard, with plain text for apps that
-/// take only that: Copy as Rich Text, which the webview can only do in a
-/// user gesture.
-#[tauri::command]
-fn write_clipboard_html<R: Runtime>(app: tauri::AppHandle<R>, html: String, text: String) -> Result<(), String> {
-    use tauri_plugin_clipboard_manager::ClipboardExt;
-    app.clipboard().write_html(html, Some(text)).map_err(|e| e.to_string())
-}
-
-/// Puts plain text on the clipboard: Copy as HTML Code, outside a user
-/// gesture.
-#[tauri::command]
-fn write_clipboard_text<R: Runtime>(app: tauri::AppHandle<R>, text: String) -> Result<(), String> {
-    use tauri_plugin_clipboard_manager::ClipboardExt;
-    app.clipboard().write_text(text).map_err(|e| e.to_string())
 }
 
 #[derive(Serialize, Default)]
@@ -159,20 +129,29 @@ fn show_in_folder(path: String) -> Result<(), String> {
     tauri_plugin_opener::reveal_item_in_dir(&path).map_err(|e| format!("Cannot show {path}: {e}"))
 }
 
+/// A formula typeset as SVG for the editor, as the PDF sets it; `None`
+/// when the PDF sets it as written, as one with errors.
+#[tauri::command]
+async fn render_math(math: String, display: bool) -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || rinee_core::math::to_svg(&math, display))
+        .await
+        .map_err(|e| e.to_string())
+}
+
 /// The PDF of a Rin document, its images found beside `doc_path`; or why
 /// it can't be made, such as a font it names that isn't found.
-fn pdf_of(markdown: &str, doc_path: Option<&str>) -> Result<Vec<u8>, String> {
+fn pdf_of(source: &str, doc_path: Option<&str>) -> Result<Vec<u8>, String> {
     let root = files::document_root(doc_path);
-    let doc = rinee_core::parse(&markdown.replace("\r\n", "\n").replace('\r', "\n"));
-    rinee_core::pdf::to_pdf_with(&doc, &docx::Images { root: &root })
+    let doc = rinee_core::parse(&source.replace("\r\n", "\n").replace('\r', "\n"));
+    rinee_core::pdf::to_pdf_with(&doc, &resources::Beside { root: &root })
 }
 
 /// Exports to PDF; returns the warnings, or the errors on failure (no PDF
 /// is written). rinpdf has no warnings yet.
 #[tauri::command]
-async fn export_pdf(markdown: String, doc_path: Option<String>, out_path: String) -> Result<Vec<String>, Vec<String>> {
+async fn export_pdf(source: String, doc_path: Option<String>, out_path: String) -> Result<Vec<String>, Vec<String>> {
     tauri::async_runtime::spawn_blocking(move || {
-        let pdf = pdf_of(&markdown, doc_path.as_deref()).map_err(|e| vec![e])?;
+        let pdf = pdf_of(&source, doc_path.as_deref()).map_err(|e| vec![e])?;
         files::write_atomic(Path::new(&out_path), &pdf).map_err(|e| vec![e])?;
         Ok(Vec::new())
     })
@@ -180,43 +159,21 @@ async fn export_pdf(markdown: String, doc_path: Option<String>, out_path: String
     .map_err(|e| vec![e.to_string()])?
 }
 
-/// Writes the Typst source the PDF is made from.
-#[tauri::command]
-fn export_typst(markdown: String, out_path: String) -> Result<(), String> {
-    let markdown = markdown.replace("\r\n", "\n").replace('\r', "\n");
-    let source = rinee_core::to_typst(&rinee_core::parse(&markdown));
-    files::write_atomic(Path::new(&out_path), source.as_bytes())
-}
-
 /// Prints the document as its PDF; returns the warnings, or the errors
 /// when it can't be made.
 #[tauri::command]
 async fn print_pdf<R: Runtime>(
     window: tauri::Window<R>,
-    markdown: String,
+    source: String,
     doc_path: Option<String>,
     title: String,
 ) -> Result<Vec<String>, Vec<String>> {
-    let pdf = tauri::async_runtime::spawn_blocking(move || pdf_of(&markdown, doc_path.as_deref()))
+    let pdf = tauri::async_runtime::spawn_blocking(move || pdf_of(&source, doc_path.as_deref()))
         .await
         .map_err(|e| vec![e.to_string()])?
         .map_err(|e| vec![e])?;
     print::print(&window, pdf, title).map_err(|e| vec![e])?;
     Ok(Vec::new())
-}
-
-/// Writes the document as a Word file, its images, found beside it,
-/// embedded; formulas stay as their source.
-#[tauri::command]
-async fn export_docx(markdown: String, doc_path: Option<String>, out_path: String) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let root = files::document_root(doc_path.as_deref());
-        let markdown = markdown.replace("\r\n", "\n").replace('\r', "\n");
-        let docx = rinee_core::docx::to_docx_with(&rinee_core::parse(&markdown), &docx::Images { root: &root });
-        files::write_atomic(Path::new(&out_path), &docx)
-    })
-    .await
-    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -629,12 +586,8 @@ fn handlers<R: Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + Syn
         create_document,
         show_in_folder,
         print_pdf,
-        export_typst,
-        clipboard_text,
-        write_clipboard_html,
-        write_clipboard_text,
         export_pdf,
-        export_docx,
+        render_math,
         images_under,
         image_src,
         save_image,
@@ -671,7 +624,6 @@ pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_clipboard_manager::init())
         // Reopen the window where and as large as it was.
         // Only the first window comes back where it was; the others cascade
         // from whichever window opened them.

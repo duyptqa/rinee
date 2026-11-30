@@ -382,30 +382,9 @@ try {
       dt.setData("text/plain", ${JSON.stringify(plain)});
       document.querySelector(".editor").dispatchEvent(new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true }));
     })()`);
-  // Marks what rinee puts on the clipboard, so pasting it back keeps the Markdown.
-  const RINEE = '<meta name="generator" content="rinee">';
-  await test("pasted formatting becomes Markdown", "Notes\n\n‸", async () => {
-    await pasteHtml(
-      '<meta charset="utf-8"><h2>Plan</h2><p>Ship <b>today</b>, see <a href="https://x.org/p">the plan</a>.</p><ul><li>one</li><li>two</li></ul>',
-      "Plan\nShip today, see the plan.\none\ntwo");
-  }, "Notes\n\n## Plan\n\nShip **today**, see [the plan](https://x.org/p).\n\n- one\n- two‸");
-  await test("pasted Wikipedia math becomes a Rin formula", "‸", async () => {
-    await pasteHtml(
-      '<p>Energy <span class="mwe-math-element"><span style="display: none;"><math alttext="{\\displaystyle E=mc^{2}}"><semantics><mrow><mi>E</mi></mrow><annotation encoding="application/x-tex">{\\displaystyle E=mc^{2}}</annotation></semantics></math></span><img class="mwe-math-fallback-image-inline" src="https://wikimedia.org/x.svg" alt="{\\displaystyle E=mc^{2}}"></span> holds.</p>',
-      "Energy E = m c 2 {\\displaystyle E=mc^{2}} holds.");
-  }, "Energy $E=mc^2$ holds.‸");
-  await test("an AI chat's LaTeX pastes as Rin math", "‸", async () => {
-    await pasteHtml("", "Area \\(\\pi r^2\\), and\n\n\\[\n\\frac{a}{b}\n\\]");
-  }, "Area $@pi r^2$, and\n\n$$\na/b\n$$‸");
-  await test("rinee's own copies paste their Markdown", "‸", async () => {
-    await pasteHtml(RINEE + "<p><strong>x</strong> $y$</p>", "**x** $y$");
-  }, "**x** $y$‸");
-  await test("formatting pastes as text in a code block", "```\n‸\n```", async () => {
-    await pasteHtml("<p><b>a</b> *b*</p>", "a *b*");
-  }, "```\na *b*‸\n```");
-  await test("a code editor's colours paste as plain text", "‸", async () => {
-    await pasteHtml('<div style="white-space: pre;"><span style="color: #569cd6;">let</span> x = *p;</div>', "let x = *p;");
-  }, "let x = *p;‸");
+  await test("pasted formatting pastes as its text", "Notes\n\n‸", async () => {
+    await pasteHtml("<h2>Plan</h2><p>Ship <b>today</b>.</p>", "Plan\nShip today.");
+  }, "Notes\n\nPlan\nShip today.‸");
   const cmdClick = (sel) => evaluate(`document.querySelector(${JSON.stringify(sel)}).dispatchEvent(new MouseEvent("click", { metaKey: true, ctrlKey: true, bubbles: true, cancelable: true }))`);
   await test("cmd-clicking a #link goes to its heading", "See [the plan](#next-steps).\n\n# Intro\n\n## Next steps\n\nDo it.‸", async () => {
     await cmdClick('[data-href="#next-steps"]');
@@ -811,15 +790,15 @@ try {
           return 2;
         }
         if (cmd === "export_pdf") return [];
+        if (cmd === "render_math") return args.math.trim() === "drawn" ? '<svg class="drawn"></svg>' : null;
         if (cmd === "print_pdf") return preset("printWarnings", []);
-        if (cmd === "clipboard_text") return "<b>bold</b> *as typed*";
         if (cmd === "documents_under") return window.__under ?? [];
         if (cmd === "images_under") return window.__images ?? [];
         if (cmd === "search_folder") return window.__hits ?? [];
         if (cmd === "create_document") return args.dir + "/Untitled.rin";
         if (cmd === "rename_document" || cmd === "rename_file") {
           if (args.name.includes("/")) throw "“" + args.name + "” cannot be a file name.";
-          return args.path.replace(/[^/]*$/, args.name.includes(".") ? args.name : args.name + ".md");
+          return args.path.replace(/[^/]*$/, /\.rin$/i.test(args.name) ? args.name : args.name + ".rin");
         }
         if (cmd === "list_folder") return window.__folders?.[args.dir] ?? { folders: [], documents: window.__docs ?? [] };
         if (cmd === "drop_info") return window.__dropInfo ?? { text: null, copy: false };
@@ -828,7 +807,7 @@ try {
         return null;
       } },
       webviewWindow: { getCurrentWebviewWindow: () => ({ listen: async (name, cb) => { (__listeners[name] ??= []).push(cb); return () => {}; } }) },
-      dialog: { save: async (options) => { __calls.push("dialog_save"); __args.dialog_save = options; return preset("savePath", "/docs/report.md"); }, open: async () => { __calls.push("dialog_open"); return window.__openPath ?? null; }, message: async () => { document.activeElement?.blur(); return preset("answer", "Ok"); } },
+      dialog: { save: async (options) => { __calls.push("dialog_save"); __args.dialog_save = options; return preset("savePath", "/docs/report.rin"); }, open: async () => { __calls.push("dialog_open"); return window.__openPath ?? null; }, message: async () => { document.activeElement?.blur(); return preset("answer", "Ok"); } },
       opener: { openUrl: async () => {} },
     };` });
   async function reloadApp(presets = {}) {
@@ -960,7 +939,7 @@ try {
     await expectEq("JSON.stringify(__args.save_recovery)", JSON.stringify({ text: "drafts" }));
   }, "drafts|");
   {
-    await reloadApp({ recovery: { path: "/docs/a.md", text: "saved plus more" }, disk: "saved" });
+    await reloadApp({ recovery: { path: "/docs/a.rin", text: "saved plus more" }, disk: "saved" });
     const ok = (await evaluate("wasmBindings.rinee_text()")) === "saved plus more"
       && (await evaluate("document.querySelector('.status-file').textContent")).includes("edited")
       && !(await evaluate("__calls.includes('clear_recovery')"));
@@ -985,7 +964,7 @@ try {
   };
   {
     await reloadApp({ disk: "mine", conflict: true, answer: "Replace" });
-    await openFile("/docs/a.md");
+    await openFile("/docs/a.rin");
     await evaluate("document.querySelector('.editor').focus()");
     await type("!");
     await evaluate(`__listeners["menu"][0]({ payload: "save" })`);
@@ -998,7 +977,7 @@ try {
   }
   {
     await reloadApp({ disk: "old", modified: 5 });
-    await openFile("/docs/a.md");
+    await openFile("/docs/a.rin");
     await evaluate(`sessionStorage.setItem("disk", JSON.stringify("new text")); sessionStorage.setItem("modified", "7")`);
     await evaluate("window.dispatchEvent(new Event('focus'))");
     await sleep(150);
@@ -1011,10 +990,10 @@ try {
     // A window in use leaves its document alone and asks for a new window.
     await reloadApp({ disk: "other" });
     await type("mine");
-    await openFile("/docs/b.md");
+    await openFile("/docs/b.rin");
     const text = await evaluate("wasmBindings.rinee_text()");
     const args = await evaluate("JSON.stringify(__args.open_in_new_window ?? null)");
-    const ok = text === "mine" && args === JSON.stringify({ path: "/docs/b.md" }) && !(await evaluate("__calls.includes('read_file')"));
+    const ok = text === "mine" && args === JSON.stringify({ path: "/docs/b.rin" }) && !(await evaluate("__calls.includes('read_file')"));
     results.push(ok);
     console.log(ok ? "  ok  a file opened from outside gets its own window when this one is in use" : `FAIL  a file opened from outside gets its own window (${JSON.stringify(text)}, ${args})`);
   }
@@ -1022,31 +1001,31 @@ try {
     // File › Open follows the same rule, without asking about this window's work.
     await reloadApp({ disk: "other" });
     await type("mine");
-    await evaluate(`window.__openPath = "/docs/c.md"; __listeners["menu"][0]({ payload: "open" })`);
+    await evaluate(`window.__openPath = "/docs/c.rin"; __listeners["menu"][0]({ payload: "open" })`);
     await sleep(150);
     await evaluate("window.__openPath = null");
     const text = await evaluate("wasmBindings.rinee_text()");
     const args = await evaluate("JSON.stringify(__args.open_in_new_window ?? null)");
-    const ok = text === "mine" && args === JSON.stringify({ path: "/docs/c.md" }) && !(await evaluate("__calls.includes('message')"));
+    const ok = text === "mine" && args === JSON.stringify({ path: "/docs/c.rin" }) && !(await evaluate("__calls.includes('message')"));
     results.push(ok);
     console.log(ok ? "  ok  File › Open puts a file in a new window when this one is in use" : `FAIL  File › Open puts a file in a new window (${JSON.stringify(text)}, ${args})`);
   }
   {
     // Dropped documents: the first fills this blank window, the next gets its own.
     await reloadApp({ disk: "dropped" });
-    await evaluate(`__listeners["tauri://drag-drop"][0]({ payload: { paths: ["/docs/d.md", "/docs/e.md"], position: { x: 10, y: 10 } } })`);
+    await evaluate(`__listeners["tauri://drag-drop"][0]({ payload: { paths: ["/docs/d.rin", "/docs/e.rin"], position: { x: 10, y: 10 } } })`);
     await sleep(200);
     const text = await evaluate("wasmBindings.rinee_text()");
     const read = await evaluate("JSON.stringify(__args.read_file)");
     const other = await evaluate("JSON.stringify(__args.open_in_new_window ?? null)");
-    const ok = text === "dropped" && read === JSON.stringify({ path: "/docs/d.md" }) && other === JSON.stringify({ path: "/docs/e.md" });
+    const ok = text === "dropped" && read === JSON.stringify({ path: "/docs/d.rin" }) && other === JSON.stringify({ path: "/docs/e.rin" });
     results.push(ok);
     console.log(ok ? "  ok  dropped documents open like any other" : `FAIL  dropped documents open like any other (${JSON.stringify(text)}, ${read}, ${other})`);
   }
   for (const [answer, want, clean] of [["Revert", "saved", true], ["Cancel", "saved!", false]]) {
     // Revert to Saved: asks, then reloads the file (or keeps the changes).
     await reloadApp({ disk: "saved", answer });
-    await openFile("/docs/r.md");
+    await openFile("/docs/r.rin");
     await evaluate("document.querySelector('.editor').focus()");
     await key("End");
     await type("!");
@@ -1058,27 +1037,15 @@ try {
     results.push(ok);
     console.log(ok ? `  ok  Revert to Saved, answered ${answer}` : `FAIL  Revert to Saved, answered ${answer} (${JSON.stringify(text)}, edited=${edited})`);
   }
-  for (const [savePath, note] of [["/docs/f.typ", ""], ["/elsewhere/f.typ", ": keep it beside the document to find its images"]]) {
-    // Export Typst writes the source, noting when it lands away from the images.
-    await reloadApp({ disk: "# Plan", savePath });
-    await openFile("/docs/f.md");
-    await evaluate(`__listeners["menu"][0]({ payload: "export_typst" })`);
-    await sleep(100);
-    const args = await evaluate("JSON.stringify(__args.export_typst)");
-    const msg = await evaluate("document.querySelector('.status-msg').textContent");
-    const ok = args === JSON.stringify({ markdown: "# Plan", outPath: savePath }) && msg === `Exported f.typ${note}`;
-    results.push(ok);
-    console.log(ok ? `  ok  Export Typst to ${savePath}` : `FAIL  Export Typst to ${savePath} (${args}, ${msg})`);
-  }
   {
-    // Save As keeps an open file's name and extension: a .md stays .md.
+    // Save As offers the open file's own name.
     await reloadApp({ disk: "# Plan", savePath: null });
-    await openFile("/docs/a.md");
+    await openFile("/docs/a.rin");
     await evaluate(`__listeners["menu"][0]({ payload: "save_as" })`);
     await sleep(100);
     const name = await evaluate("__args.dialog_save?.defaultPath");
-    results.push(name === "/docs/a.md");
-    console.log(name === "/docs/a.md" ? "  ok  Save As keeps a .md file's name" : `FAIL  Save As keeps a .md file's name (${name})`);
+    results.push(name === "/docs/a.rin");
+    console.log(name === "/docs/a.rin" ? "  ok  Save As offers the file's own name" : `FAIL  Save As offers the file's own name (${name})`);
   }
   for (const [text, expected] of [["Notes\n\n## Q3 *Report*: draft\n", "Q3 Report draft.rin"], ["Just text.", "Untitled.rin"]]) {
     // A document not saved yet is offered a name from its first heading.
@@ -1093,12 +1060,12 @@ try {
   {
     // Print sends the document, and says when the PDF has warnings.
     await reloadApp({ disk: "# Plan", printWarnings: ["image x.png was not found"] });
-    await openFile("/docs/p.md");
+    await openFile("/docs/p.rin");
     await evaluate(`__listeners["menu"][0]({ payload: "print" })`);
     await sleep(100);
     const args = await evaluate("JSON.stringify(__args.print_pdf)");
     const msg = await evaluate("document.querySelector('.status-msg').textContent");
-    const ok = args === JSON.stringify({ markdown: "# Plan", docPath: "/docs/p.md", title: "p.md" })
+    const ok = args === JSON.stringify({ source: "# Plan", docPath: "/docs/p.rin", title: "p.rin" })
       && msg === "Printing with 1 warning(s): image x.png was not found";
     results.push(ok);
     console.log(ok ? "  ok  Print sends the document as a PDF" : `FAIL  Print sends the document (${args}, ${msg})`);
@@ -1110,21 +1077,21 @@ try {
     await sleep(50);
     const msg = await evaluate("document.querySelector('.status-msg').textContent");
     const askedBefore = await evaluate("__calls.includes('show_in_folder')");
-    await openFile("/docs/f.md");
+    await openFile("/docs/f.rin");
     await evaluate(`__listeners["menu"][0]({ payload: "show_in_folder" })`);
     await sleep(50);
     const args = await evaluate("JSON.stringify(__args.show_in_folder)");
-    const ok = msg === "This document has no file yet: save it first" && !askedBefore && args === JSON.stringify({ path: "/docs/f.md" });
+    const ok = msg === "This document has no file yet: save it first" && !askedBefore && args === JSON.stringify({ path: "/docs/f.rin" });
     results.push(ok);
     console.log(ok ? "  ok  Show in Finder shows the document's file" : `FAIL  Show in Finder (${msg}, ${askedBefore}, ${args})`);
   }
   {
     // A file another window already shows is brought forward, not reopened.
     await reloadApp({ disk: "other", shown: true });
-    await openFile("/docs/b.md");
+    await openFile("/docs/b.rin");
     const calls = await evaluate("JSON.stringify(__calls.filter(c => ['read_file', 'open_in_new_window'].includes(c)))");
     const asked = await evaluate("JSON.stringify(__args.show_document)");
-    const ok = calls === "[]" && asked === JSON.stringify({ path: "/docs/b.md" });
+    const ok = calls === "[]" && asked === JSON.stringify({ path: "/docs/b.rin" });
     results.push(ok);
     console.log(ok ? "  ok  a file already open in a window brings that window forward" : `FAIL  a file already open brings its window forward (${calls}, ${asked})`);
   }
@@ -1172,6 +1139,20 @@ try {
     const ok = title === "`\\` escapes ASCII punctuation only; write `@alpha`";
     results.push(ok);
     console.log(ok ? "  ok  a formula that doesn't parse says why" : `FAIL  math error (${title})`);
+  }
+  {
+    // A formula is typeset once the caret is elsewhere; one the PDF sets
+    // as written stays as its source.
+    await load("Ship $drawn$ and $raw$.\n\nEnd", 28);
+    await sleep(150);
+    const drawn = await evaluate("document.querySelectorAll('.w.math > svg.drawn').length");
+    const raw = await evaluate("[...document.querySelectorAll('.mathsrc')].map(e => e.textContent).join('|')");
+    await evaluate("wasmBindings.rinee_select(7, 7)");
+    await sleep(150);
+    const editing = await evaluate("document.querySelectorAll('.w.math > svg.drawn').length");
+    const ok = drawn === 1 && raw === "$raw$" && editing === 0;
+    results.push(ok);
+    console.log(ok ? "  ok  formulas are typeset away from the caret" : `FAIL  typeset math (${drawn}, ${JSON.stringify(raw)}, ${editing})`);
   }
 
   {
@@ -1222,37 +1203,6 @@ try {
   }
 
   {
-    const src = "# Plan\n\nShip **today**.";
-    await load(src, src.length);
-    await evaluate(`document.addEventListener("copy", e => {
-      window.__copied = { html: e.clipboardData.getData("text/html"), text: e.clipboardData.getData("text/plain") };
-    }, { once: true })`);
-    // Copying needs a user gesture, as a menu click is.
-    await send("Runtime.evaluate", { expression: `__listeners["menu"][0]({ payload: "copy_rich" })`, userGesture: true });
-    const c = await evaluate("window.__copied");
-    const ok = c?.text === src && c.html === RINEE + "<h1 id=\"plan\">Plan</h1>\n<p>Ship <strong>today</strong>.</p>\n";
-    results.push(ok);
-    console.log(ok ? "  ok  copy as rich text puts formatted HTML on the clipboard" : `FAIL  rich copy (${JSON.stringify(c)})`);
-  }
-  {
-    const src = "# Plan\n\nShip **today**. ![logo](img/logo.png)";
-    await load(src, src.length);
-    await evaluate(`document.addEventListener("copy", e => {
-      window.__copied = { html: e.clipboardData.getData("text/html"), text: e.clipboardData.getData("text/plain") };
-    }, { once: true })`);
-    await send("Runtime.evaluate", { expression: `__listeners["menu"][0]({ payload: "copy_html" })`, userGesture: true });
-    const c = await evaluate("window.__copied");
-    // Without a gesture (as in the app) the backend writes it as text.
-    await evaluate(`document.addEventListener("copy", e => e.stopImmediatePropagation(), { capture: true, once: true })`);
-    await evaluate(`__listeners["menu"][0]({ payload: "copy_html" })`);
-    await sleep(50);
-    const a = await evaluate("__args.write_clipboard_text");
-    const ok = c?.html === "" && c.text.startsWith('<h1 id="plan">Plan</h1>') && c.text.includes('src="img/logo.png"')
-      && !c.text.includes("rinee") && a?.text === c.text;
-    results.push(ok);
-    console.log(ok ? "  ok  copy as HTML code puts the HTML source on the clipboard as text" : `FAIL  html copy (${JSON.stringify(c)}, ${JSON.stringify(a)})`);
-  }
-  {
     // Select All (the native one, as in the app) takes the syntax hidden
     // at either end of the document.
     const src = "## Results\n\nWe were **faster**\n";
@@ -1267,37 +1217,11 @@ try {
     results.push(ok);
     console.log(ok ? "  ok  Select All takes the hidden syntax at the ends" : `FAIL  select all (${sel} / ${word})`);
   }
-  {
-    // In the app the menu command reaches the page without a user gesture,
-    // so WebKit fires no copy event; the backend writes the clipboard
-    // instead. (Chrome copies anyway: the event is stopped here.)
-    const src = "# Plan\n\nShip **today**.";
-    await load(src, src.length);
-    await evaluate(`document.addEventListener("copy", e => e.stopImmediatePropagation(), { capture: true, once: true })`);
-    await evaluate(`__listeners["menu"][0]({ payload: "copy_rich" })`);
-    await sleep(50);
-    const a = await evaluate("__args.write_clipboard_html");
-    const ok = a?.text === src && a.html === RINEE + "<h1 id=\"plan\">Plan</h1>\n<p>Ship <strong>today</strong>.</p>\n";
-    results.push(ok);
-    console.log(ok ? "  ok  rich copy without a user gesture goes through the backend" : `FAIL  rich copy fallback (${JSON.stringify(a)})`);
-  }
-  {
-    const src = "---\nnumbering: true\n---\n# One\n\n# Two\n\nBody.";
-    await load(src, src.indexOf("# Two"), src.length);
-    await evaluate(`document.addEventListener("copy", e => {
-      window.__copied = { html: e.clipboardData.getData("text/html"), text: e.clipboardData.getData("text/plain") };
-    }, { once: true })`);
-    await send("Runtime.evaluate", { expression: `__listeners["menu"][0]({ payload: "copy_rich" })`, userGesture: true });
-    const c = await evaluate("window.__copied");
-    const ok = c?.text === "# Two\n\nBody." && c.html.startsWith(RINEE + "<h1 id=\"two\">2 Two</h1>");
-    results.push(ok);
-    console.log(ok ? "  ok  a copied section keeps its number" : `FAIL  rich copy of a part (${JSON.stringify(c)})`);
-  }
 
   {
     await reloadApp({ disk: "See [the ideas]" });
-    await openFile("/docs/notes/plan.md");
-    await evaluate(`window.__under = ["/docs/notes/plan.md", "/docs/notes/ideas.md", "/docs/notes/old/team notes.md"]`);
+    await openFile("/docs/notes/plan.rin");
+    await evaluate(`window.__under = ["/docs/notes/plan.rin", "/docs/notes/ideas.rin", "/docs/notes/old/team notes.rin"]`);
     await evaluate("document.querySelector('.editor').focus(); wasmBindings.rinee_select(15, 15)");
     await type("(");
     await sleep(80);
@@ -1308,15 +1232,15 @@ try {
     await key("Enter");
     const s = await state();
     await evaluate("window.__under = null");
-    const ok = all === "ideas.md / old/team%20notes.md" && some === "old/team%20notes.md"
-      && s.text === "See [the ideas](old/team%20notes.md)";
+    const ok = all === "ideas.rin / old/team%20notes.rin" && some === "old/team%20notes.rin"
+      && s.text === "See [the ideas](old/team%20notes.rin)";
     results.push(ok);
     console.log(ok ? "  ok  a link's path suggests the documents nearby" : `FAIL  link paths (${all} | ${some} | ${JSON.stringify(s)})`);
   }
   {
     await reloadApp({ disk: "A chart: ![chart]" });
-    await openFile("/docs/notes/plan.md");
-    await evaluate(`window.__under = ["/docs/notes/ideas.md"]; window.__images = ["/docs/notes/assets/chart.png", "/docs/notes/logo.svg"]`);
+    await openFile("/docs/notes/plan.rin");
+    await evaluate(`window.__under = ["/docs/notes/ideas.rin"]; window.__images = ["/docs/notes/assets/chart.png", "/docs/notes/logo.svg"]`);
     await evaluate("document.querySelector('.editor').focus(); wasmBindings.rinee_select(17, 17)");
     await type("(ch");
     await sleep(80);
@@ -1452,56 +1376,18 @@ try {
     await sleep(100);
     const seen = await evaluate(calls("dialog_save", "export_pdf"));
     const out = await evaluate("__args.export_pdf?.outPath");
-    const ok = seen === "dialog_save,export_pdf,export_pdf" && out === "/docs/report.md";
+    const ok = seen === "dialog_save,export_pdf,export_pdf" && out === "/docs/report.rin";
     results.push(ok);
     console.log(ok ? "  ok  exporting again reuses the last PDF's path" : `FAIL  export again (${seen}, ${out})`);
-  }
-  {
-    await reloadApp();
-    await load("---\ntitle: Q4 plan\n---\nShip **today** and $raw$.\n\nEnd", 0);
-    await sleep(150);
-    await evaluate(`__listeners["menu"][0]({ payload: "export_html" })`);
-    await sleep(100);
-    const a = await evaluate("__args.write_file");
-    const ok = !!a && a.path === "/docs/report.md" && a.text.startsWith("<!doctype html>")
-      && a.text.includes("<title>Q4 plan</title>")
-      && a.text.includes('<p>Ship <strong>today</strong> and <code class="math">raw</code>.</p>');
-    results.push(ok);
-    console.log(ok ? "  ok  export HTML saves a web page" : `FAIL  export HTML (${JSON.stringify(a)?.slice(0, 200)})`);
   }
   {
     await reloadApp();
     await load("```mermaid\nflowchart LR\n  A --> B\n```\n\nnext");
     await sleep(150);
     const shown = await evaluate("document.querySelector('.editor .src.lang-mermaid')?.textContent");
-    await evaluate(`__listeners["menu"][0]({ payload: "export_html" })`);
-    await sleep(100);
-    const page = await evaluate("__args.write_file?.text ?? ''");
-    const ok = shown === "flowchart LR\n  A --> B" && page.includes('<code class="language-mermaid">');
+    const ok = shown === "flowchart LR\n  A --> B";
     results.push(ok);
     console.log(ok ? "  ok  a mermaid block stays code" : `FAIL  mermaid code (${JSON.stringify(shown)})`);
-  }
-  {
-    await reloadApp({ disk: "# Plan {#sec-plan}\n\nA ==key== point, see @sec-plan.\n\n![Chart](img/a.png)\n", savePath: "/docs/out/plan.md" });
-    await openFile("/docs/plan.rin");
-    await evaluate(`__listeners["menu"][0]({ payload: "export_markdown" })`);
-    await sleep(100);
-    const a = await evaluate("__args.write_file");
-    const name = await evaluate("__args.dialog_save?.defaultPath");
-    const ok = !!a && a.path === "/docs/out/plan.md" && name === "/docs/plan.md"
-      && a.text === "# Plan\n\nA <mark>key</mark> point, see [Plan](#plan).\n\n![Chart](../img/a.png)\n\n*Figure 1: Chart*\n";
-    results.push(ok);
-    console.log(ok ? "  ok  export Markdown saves standard Markdown" : `FAIL  export Markdown (${name} ${JSON.stringify(a)?.slice(0, 300)})`);
-  }
-  {
-    await reloadApp({ disk: "Notes", savePath: null });
-    await openFile("/docs/plan.md");
-    await evaluate(`__listeners["menu"][0]({ payload: "export_markdown" })`);
-    await sleep(100);
-    const name = await evaluate("__args.dialog_save?.defaultPath");
-    const ok = name === "/docs/plan (exported).md";
-    results.push(ok);
-    console.log(ok ? "  ok  a Markdown document isn't offered its own file to export over" : `FAIL  export Markdown name (${name})`);
   }
   {
     await reloadApp();
@@ -1532,8 +1418,8 @@ try {
   }
   {
     await reloadApp({ disk: "Other text" });
-    await evaluate(`window.__docs = ["/docs/a.md", "/docs/b.rin"]`);
-    await openFile("/docs/a.md");
+    await evaluate(`window.__docs = ["/docs/a.rin", "/docs/b.rin"]`);
+    await openFile("/docs/a.rin");
     await evaluate(`__listeners["menu"][0]({ payload: "toggle_files" })`);
     await sleep(100);
     const items = await evaluate(`[...document.querySelectorAll(".files .outline-item")].map(b => b.textContent + (b.getAttribute("aria-current") === "page" ? "*" : ""))`);
@@ -1542,7 +1428,7 @@ try {
     const read = await evaluate("JSON.stringify(__args.read_file)");
     const now = await evaluate(`[...document.querySelectorAll(".files .outline-item")].map(b => b.getAttribute("aria-current") === "page")`);
     await evaluate(`__listeners["menu"][0]({ payload: "toggle_files" }); window.__docs = null`);
-    const ok = JSON.stringify(items) === '["a.md*","b.rin"]' && read === JSON.stringify({ path: "/docs/b.rin" })
+    const ok = JSON.stringify(items) === '["a.rin*","b.rin"]' && read === JSON.stringify({ path: "/docs/b.rin" })
       && JSON.stringify(now) === "[false,true]";
     results.push(ok);
     console.log(ok ? "  ok  the Files panel lists the documents beside this one and opens them" : `FAIL  Files panel (${JSON.stringify(items)}, ${read}, ${JSON.stringify(now)})`);
@@ -1550,10 +1436,10 @@ try {
   {
     await reloadApp({ disk: "Text" });
     await evaluate(`window.__folders = {
-      "/docs": { folders: ["/docs/notes"], documents: ["/docs/a.md"] },
-      "/docs/notes": { folders: [], documents: ["/docs/notes/c.md"] },
+      "/docs": { folders: ["/docs/notes"], documents: ["/docs/a.rin"] },
+      "/docs/notes": { folders: [], documents: ["/docs/notes/c.rin"] },
     }`);
-    await openFile("/docs/a.md");
+    await openFile("/docs/a.rin");
     await evaluate(`__listeners["menu"][0]({ payload: "toggle_files" })`);
     await sleep(100);
     const entries = `[...document.querySelectorAll(".files .outline-item")].map(b => b.textContent.trim() + "@" + b.style.paddingLeft).join(" ")`;
@@ -1561,7 +1447,7 @@ try {
     await evaluate(`document.querySelector(".files .folder").click()`);
     await sleep(100);
     const opened = await evaluate(entries);
-    await evaluate(`[...document.querySelectorAll(".files .outline-item")].find(b => b.textContent.includes("c.md")).click()`);
+    await evaluate(`[...document.querySelectorAll(".files .outline-item")].find(b => b.textContent.includes("c.rin")).click()`);
     await sleep(150);
     const read = await evaluate("__args.read_file?.path");
     const after = await evaluate(entries);
@@ -1569,16 +1455,16 @@ try {
     await sleep(100);
     const shut = await evaluate(entries);
     await evaluate(`__listeners["menu"][0]({ payload: "toggle_files" }); window.__folders = null`);
-    const ok = closed === "▸ notes@10px a.md@10px" && opened === "▾ notes@10px c.md@24px a.md@10px"
-      && read === "/docs/notes/c.md" && after === opened && shut === closed;
+    const ok = closed === "▸ notes@10px a.rin@10px" && opened === "▾ notes@10px c.rin@24px a.rin@10px"
+      && read === "/docs/notes/c.rin" && after === opened && shut === closed;
     results.push(ok);
     console.log(ok ? "  ok  the Files panel opens folders and their documents" : `FAIL  Files folders (${closed} | ${opened} | ${read} | ${after} | ${shut})`);
   }
   {
     // A right click on a document or folder there asks for its menu.
     await reloadApp({ disk: "Text" });
-    await evaluate(`window.__folders = { "/docs": { folders: ["/docs/notes"], documents: ["/docs/a.md"] } }`);
-    await openFile("/docs/a.md");
+    await evaluate(`window.__folders = { "/docs": { folders: ["/docs/notes"], documents: ["/docs/a.rin"] } }`);
+    await openFile("/docs/a.rin");
     await evaluate(`__listeners["menu"][0]({ payload: "toggle_files" })`);
     await sleep(100);
     const right = (sel) => evaluate(`(() => {
@@ -1593,15 +1479,15 @@ try {
     await sleep(50);
     const folder = await evaluate("JSON.stringify(__args.file_menu)");
     await evaluate(`__listeners["menu"][0]({ payload: "toggle_files" }); window.__folders = null`);
-    const ok = docPrevented && doc === '{"path":"/docs/a.md","document":true}' && folder === '{"path":"/docs/notes","document":false}';
+    const ok = docPrevented && doc === '{"path":"/docs/a.rin","document":true}' && folder === '{"path":"/docs/notes","document":false}';
     results.push(ok);
     console.log(ok ? "  ok  a right click in the Files panel asks for the file's menu" : `FAIL  Files menu (${docPrevented} ${doc} ${folder})`);
   }
   {
     // A long list: the document open is scrolled into sight, once.
     await reloadApp({ disk: "Text" });
-    await evaluate(`window.__docs = Array.from({ length: 60 }, (_, i) => "/docs/d" + i + ".md")`);
-    await openFile("/docs/d50.md");
+    await evaluate(`window.__docs = Array.from({ length: 60 }, (_, i) => "/docs/d" + i + ".rin")`);
+    await openFile("/docs/d50.rin");
     await evaluate(`__listeners["menu"][0]({ payload: "toggle_files" })`);
     await sleep(200);
     const inSight = () => evaluate(`(() => {
@@ -1623,10 +1509,10 @@ try {
     // The Files panel from the keyboard: arrows move and open, Home and End.
     await reloadApp({ disk: "Text" });
     await evaluate(`window.__folders = {
-      "/docs": { folders: ["/docs/notes"], documents: ["/docs/a.md"] },
-      "/docs/notes": { folders: [], documents: ["/docs/notes/c.md"] },
+      "/docs": { folders: ["/docs/notes"], documents: ["/docs/a.rin"] },
+      "/docs/notes": { folders: [], documents: ["/docs/notes/c.rin"] },
     }`);
-    await openFile("/docs/a.md");
+    await openFile("/docs/a.rin");
     await evaluate(`__listeners["menu"][0]({ payload: "toggle_files" })`);
     await sleep(100);
     const focused = () => evaluate("document.activeElement.textContent.trim()");
@@ -1652,27 +1538,27 @@ try {
     seen.push(await count(), await focused());
     const text = await evaluate("wasmBindings.rinee_text()");
     await evaluate(`__listeners["menu"][0]({ payload: "toggle_files" }); window.__folders = null`);
-    const ok = JSON.stringify(seen) === JSON.stringify(["-1,0", 3, "c.md", "solid", "+ New Document", "a.md", "▾ notes", 2, "▸ notes"]) && text === "Text";
+    const ok = JSON.stringify(seen) === JSON.stringify(["-1,0", 3, "c.rin", "solid", "+ New Document", "a.rin", "▾ notes", 2, "▸ notes"]) && text === "Text";
     results.push(ok);
     console.log(ok ? "  ok  the Files panel moves and opens folders from the keyboard" : `FAIL  Files keys (${JSON.stringify(seen)} ${JSON.stringify(text)})`);
   }
   {
     await reloadApp({ disk: "Text" });
     await evaluate(`window.__folders = {
-      "/docs": { folders: ["/docs/notes"], documents: ["/docs/a.md"] },
-      "/docs/notes": { folders: [], documents: ["/docs/notes/c.md"] },
+      "/docs": { folders: ["/docs/notes"], documents: ["/docs/a.rin"] },
+      "/docs/notes": { folders: [], documents: ["/docs/notes/c.rin"] },
     }`);
-    await openFile("/docs/a.md");
+    await openFile("/docs/a.rin");
     await evaluate(`__listeners["menu"][0]({ payload: "toggle_files" })`);
     await sleep(100);
-    await evaluate(`window.__under = ["/docs/notes/c.md"]; __listeners["menu"][0]({ payload: "quick_open" })`);
+    await evaluate(`window.__under = ["/docs/notes/c.rin"]; __listeners["menu"][0]({ payload: "quick_open" })`);
     await sleep(100);
     await key("Enter");
     await sleep(200);
     await evaluate("window.__under = null");
     const shown = await evaluate(`[...document.querySelectorAll(".files .outline-item")].map(b => b.textContent.trim() + (b.classList.contains("current") ? "*" : "")).join(" ")`);
     await evaluate(`__listeners["menu"][0]({ payload: "toggle_files" }); window.__folders = null`);
-    const ok = shown === "▾ notes c.md* a.md";
+    const ok = shown === "▾ notes c.rin* a.rin";
     results.push(ok);
     console.log(ok ? "  ok  the Files panel opens the folders down to the document" : `FAIL  Files reveal (${shown})`);
   }
@@ -1691,7 +1577,7 @@ try {
   }
   {
     await reloadApp({ disk: "Text" });
-    await openFile("/docs/draft.md");
+    await openFile("/docs/draft.rin");
     await type("!");
     await evaluate(`__listeners["menu"][0]({ payload: "rename" })`);
     await sleep(100);
@@ -1710,8 +1596,8 @@ try {
     await sleep(150);
     const refused = await evaluate(`document.querySelector(".rename-error")?.textContent`);
     await key("Escape");
-    const ok = picked === "draft" && asked === JSON.stringify({ path: "/docs/draft.md", name: "final.md" })
-      && status === "final.md • edited" && closed && refused === "“a/b” cannot be a file name.";
+    const ok = picked === "draft" && asked === JSON.stringify({ path: "/docs/draft.rin", name: "final.rin" })
+      && status === "final.rin • edited" && closed && refused === "“a/b” cannot be a file name.";
     results.push(ok);
     console.log(ok ? "  ok  File › Rename… renames the document, unsaved changes kept" : `FAIL  Rename (${picked} | ${asked} | ${status} | ${closed} | ${refused})`);
   }
@@ -1719,8 +1605,8 @@ try {
     // Rename… from another document's right click in the Files panel
     // renames that one, this window's staying as it is.
     await reloadApp({ disk: "Text" });
-    await openFile("/docs/draft.md");
-    await evaluate(`__listeners["menu"][0]({ payload: "rename:/docs/notes.md" })`);
+    await openFile("/docs/draft.rin");
+    await evaluate(`__listeners["menu"][0]({ payload: "rename:/docs/notes.rin" })`);
     await sleep(100);
     const picked = await evaluate(`(i => i.value.slice(i.selectionStart, i.selectionEnd))(document.querySelector(".rename-input"))`);
     await type("ideas");
@@ -1730,14 +1616,14 @@ try {
     const own = await evaluate("JSON.stringify(__args.rename_document ?? null)");
     const status = await evaluate(`document.querySelector(".status-file").textContent`);
     const closed = await evaluate(`!document.querySelector(".rename-input")`);
-    const ok = picked === "notes" && asked === JSON.stringify({ path: "/docs/notes.md", name: "ideas.md" })
-      && own === "null" && status === "draft.md" && closed;
+    const ok = picked === "notes" && asked === JSON.stringify({ path: "/docs/notes.rin", name: "ideas.rin" })
+      && own === "null" && status === "draft.rin" && closed;
     results.push(ok);
     console.log(ok ? "  ok  Rename… in the Files panel renames another document" : `FAIL  Rename other (${picked} | ${asked} | ${own} | ${status} | ${closed})`);
   }
   for (const answer of ["Cancel", "Don't Save"]) {
     await reloadApp({ disk: "Text", answer });
-    await openFile("/docs/a.md");
+    await openFile("/docs/a.rin");
     await type("!");
     await evaluate(`__listeners["menu"][0]({ payload: "toggle_files" })`);
     await sleep(100);
@@ -1749,7 +1635,7 @@ try {
     if (naming) await key("Escape");
     await evaluate(`__listeners["menu"][0]({ payload: "toggle_files" })`);
     const ok = answer === "Cancel"
-      ? made === "null" && read === "/docs/a.md" && naming === null
+      ? made === "null" && read === "/docs/a.rin" && naming === null
       : made === JSON.stringify({ dir: "/docs" }) && read === "/docs/Untitled.rin" && naming === "Untitled";
     results.push(ok);
     console.log(ok ? `  ok  New Document in the Files panel, unsaved changes answered ${answer}` : `FAIL  New Document, ${answer} (${made} | ${read} | ${naming})`);
@@ -1757,7 +1643,7 @@ try {
   {
     // A folder's New Document, from its right click's menu, makes one there.
     await reloadApp({ disk: "Text" });
-    await openFile("/docs/a.md");
+    await openFile("/docs/a.rin");
     await evaluate(`__listeners["menu"][0]({ payload: "new_in:/docs/notes" })`);
     await sleep(200);
     const made = await evaluate("JSON.stringify(__args.create_document ?? null)");
@@ -1771,10 +1657,10 @@ try {
   {
     await reloadApp({ disk: "budget notes\n\nThe Budget is set." });
     await evaluate(`window.__hits = [
-      { path: "/docs/x/b.md", line: 3, text: "The Budget is set." },
-      { path: "/docs/c.md", line: 1, text: "budget" },
+      { path: "/docs/x/b.rin", line: 3, text: "The Budget is set." },
+      { path: "/docs/c.rin", line: 1, text: "budget" },
     ]`);
-    await openFile("/docs/a.md");
+    await openFile("/docs/a.rin");
     await evaluate(`__listeners["menu"][0]({ payload: "find_in_folder" })`);
     await sleep(100);
     await type("budget");
@@ -1795,15 +1681,15 @@ try {
     const again = await evaluate(`document.querySelector(".quick-input")?.value + " " + document.querySelectorAll(".search-hit").length`);
     await key("Escape");
     await evaluate("window.__hits = null");
-    const ok = asked === JSON.stringify({ dir: "/docs", query: "budget" }) && shown === "x/b.md:3* c.md:1"
-      && read === "/docs/x/b.md" && sel === "18,24" && fromSelection === "Budget" && again === "Budget 2";
+    const ok = asked === JSON.stringify({ dir: "/docs", query: "budget" }) && shown === "x/b.rin:3* c.rin:1"
+      && read === "/docs/x/b.rin" && sel === "18,24" && fromSelection === "Budget" && again === "Budget 2";
     results.push(ok);
     console.log(ok ? "  ok  Find in Folder lists the lines found and opens one at the text" : `FAIL  Find in Folder (${asked} | ${shown} | ${read} | ${sel} | ${fromSelection} | ${again})`);
   }
   {
     await reloadApp({ disk: "Text" });
-    await evaluate(`window.__under =["/docs/a.md", "/docs/q4/report.md", "/docs/old/reports.rin", "/docs/plan.md"]`);
-    await openFile("/docs/a.md");
+    await evaluate(`window.__under =["/docs/a.rin", "/docs/q4/report.rin", "/docs/old/reports.rin", "/docs/plan.rin"]`);
+    await openFile("/docs/a.rin");
     await evaluate(`__listeners["menu"][0]({ payload: "quick_open" })`);
     await sleep(100);
     const focused = await evaluate(`document.activeElement?.className`);
@@ -1818,32 +1704,10 @@ try {
     const read = await evaluate("__args.read_file?.path");
     const closed = await evaluate(`!document.querySelector(".quick")`);
     await evaluate("window.__under = null");
-    const ok = focused?.includes("quick-input") && shown === "q4/report.md* old/reports.rin" && read === "/docs/old/reports.rin" && closed
+    const ok = focused?.includes("quick-input") && shown === "q4/report.rin* old/reports.rin" && read === "/docs/old/reports.rin" && closed
       && announced === "combobox,old/reports.rin,true,option";
     results.push(ok);
     console.log(ok ? "  ok  Quick Open finds a document by name and opens it" : `FAIL  Quick Open (${focused} | ${shown} | ${read} | ${closed} | ${announced})`);
-  }
-  {
-    await reloadApp({ disk: "Chart: ![](img/a.png)", savePath: "/docs/site/page.html" });
-    await openFile("/docs/notes/plan.md");
-    await evaluate(`__listeners["menu"][0]({ payload: "export_html" })`);
-    await sleep(100);
-    const a = await evaluate("__args.write_file");
-    const ok = a?.path === "/docs/site/page.html" && a.text.includes('<img src="../notes/img/a.png" alt="">');
-    results.push(ok);
-    console.log(ok ? "  ok  an exported page finds the document's images" : `FAIL  export HTML images (${a?.text?.match(/<img[^>]*>/)})`);
-  }
-  {
-    // Its path, so images are found beside it.
-    await reloadApp({ disk: "# Plan\n\nShip it.", savePath: "/docs/out/report.docx" });
-    await openFile("/docs/notes/plan.md");
-    await evaluate(`__listeners["menu"][0]({ payload: "export_docx" })`);
-    await sleep(100);
-    const a = await evaluate("__args.export_docx");
-    const ok = a?.outPath === "/docs/out/report.docx" && a.markdown === "# Plan\n\nShip it."
-      && a.docPath === "/docs/notes/plan.md";
-    results.push(ok);
-    console.log(ok ? "  ok  File > Export Word sends the document to be written" : `FAIL  export Word (${JSON.stringify(a)})`);
   }
   {
     await reloadApp();
@@ -1855,36 +1719,6 @@ try {
     const ok = text.startsWith("---\ntitle: Proposal title") && title === "Untitled — rinee";
     results.push(ok);
     console.log(ok ? "  ok  File > New from Template starts an untitled document" : `FAIL  new from template (${title}, ${text.slice(0, 40)})`);
-  }
-
-  {
-    await reloadApp();
-    await load("Let $\\frac{1}{2}$ and $\\foo$ and $x^2$.\n\n$$\n\\sum_{i=1}^{n} \\alpha_i\n$$", 0);
-    await evaluate("wasmBindings.rinee_select(4, 4)");
-    await evaluate(`__listeners["menu"][0]({ payload: "convert_latex" })`);
-    await sleep(100);
-    const one = await evaluate("wasmBindings.rinee_text()");
-    const msg1 = await evaluate("document.querySelector('.status-msg').textContent");
-    await evaluate("wasmBindings.rinee_select(29, 29)");
-    await evaluate(`__listeners["menu"][0]({ payload: "convert_latex" })`);
-    await sleep(100);
-    const all = await evaluate("wasmBindings.rinee_text()");
-    const msg2 = await evaluate("document.querySelector('.status-msg').textContent");
-    const ok = one.startsWith("Let $1/2$ and $\\foo$") && msg1 === "Converted 1 formula."
-      && all === "Let $1/2$ and $\\foo$ and $x^2$.\n\n$$\n@sum_@(i=1)^n @alpha_i\n$$"
-      && msg2 === "Converted 1 formula. Left as written: \\foo has no Rin math.";
-    results.push(ok);
-    console.log(ok ? "  ok  Format > Convert LaTeX Math rewrites formulas as Rin" : `FAIL  convert LaTeX (${JSON.stringify([one, msg1, all, msg2])})`);
-  }
-  {
-    await reloadApp();
-    await load("See ", 4);
-    await evaluate(`__listeners["menu"][0]({ payload: "paste_plain" })`);
-    await sleep(100);
-    const text = await evaluate("wasmBindings.rinee_text()");
-    const ok = text === "See <b>bold</b> *as typed*";
-    results.push(ok);
-    console.log(ok ? "  ok  Paste as Plain Text pastes the clipboard's text as it is" : `FAIL  paste as plain text (${JSON.stringify(text)})`);
   }
 
   {
@@ -2054,7 +1888,7 @@ try {
   }
 
   {
-    // Source mode shows every block's Markdown, wherever the caret is.
+    // Source mode shows every block's Rin source, wherever the caret is.
     await reloadApp();
     const src = "# One\n\nSome **bold** and $x$.\n\n| a | b |\n|---|---|\n| 1 | 2 |\n";
     await load(src, 0);
@@ -2074,7 +1908,7 @@ try {
     const ok = all && !before.includes("**") && !after.includes("**") && typed === "!" + src &&
       menu === '{"id":"toggle_source_mode","checked":true}';
     results.push(ok);
-    console.log(ok ? "  ok  source mode shows all the Markdown" : `FAIL  source mode (${JSON.stringify(source)} / ${JSON.stringify(after)} / ${menu} / ${JSON.stringify(typed)})`);
+    console.log(ok ? "  ok  source mode shows all the Rin source" : `FAIL  source mode (${JSON.stringify(source)} / ${JSON.stringify(after)} / ${menu} / ${JSON.stringify(typed)})`);
   }
 
   {
@@ -2148,7 +1982,7 @@ try {
   console.log("auto save");
   {
     await reloadApp({ disk: "draft" });
-    await openFile("/docs/auto.md");
+    await openFile("/docs/auto.rin");
     await evaluate("wasmBindings.rinee_select(5, 5)");
     await type("!");
     await sleep(2600);
@@ -2158,13 +1992,13 @@ try {
     await sleep(2600);
     const a = await evaluate("__args.write_file");
     await evaluate(`__listeners["menu"][0]({ payload: "toggle_auto_save" })`);
-    const ok = before === 0 && a?.path === "/docs/auto.md" && a.text === "draft!?";
+    const ok = before === 0 && a?.path === "/docs/auto.rin" && a.text === "draft!?";
     results.push(ok);
     console.log(ok ? "  ok  auto save saves a document after a pause, only when on" : `FAIL  auto save (${before}, ${JSON.stringify(a)})`);
   }
   {
     await reloadApp({ disk: "draft", writeError: true });
-    await openFile("/docs/auto.md");
+    await openFile("/docs/auto.rin");
     await evaluate(`__listeners["menu"][0]({ payload: "toggle_auto_save" })`);
     await evaluate("wasmBindings.rinee_select(5, 5)");
     await type("!");
@@ -2181,12 +2015,12 @@ try {
   console.log("recent documents");
   {
     await reloadApp({ disk: "text" });
-    await openFile("/docs/a.md");
+    await openFile("/docs/a.rin");
     const opened = await evaluate("__args.add_recent?.path");
     await evaluate(`__listeners["menu"][0]({ payload: "save_as" })`);
     await sleep(150);
     const saved = await evaluate("__args.add_recent?.path");
-    const ok = opened === "/docs/a.md" && saved === "/docs/report.md";
+    const ok = opened === "/docs/a.rin" && saved === "/docs/report.rin";
     results.push(ok);
     console.log(ok ? "  ok  opened and saved documents are remembered" : `FAIL  opened and saved documents are remembered (${opened}, ${saved})`);
   }

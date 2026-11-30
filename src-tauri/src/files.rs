@@ -11,11 +11,24 @@ const MAX_DOCUMENT_BYTES: u64 = 20 * 1024 * 1024;
 /// Images larger than this are not shown inline in the editor.
 const MAX_IMAGE_BYTES: u64 = 25 * 1024 * 1024;
 
-/// Reads a document, normalizing line endings to `\n`. Text that is not
-/// UTF-8 is read as UTF-16 when it starts with a byte order mark, and
-/// otherwise as Windows-1252 (which older editors saved); saving writes
-/// UTF-8.
+/// Whether `path` names a Rin document, the only kind rinee opens and
+/// saves: its extension is `.rin`.
+pub fn is_document(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e.eq_ignore_ascii_case("rin"))
+}
+
+/// Why rinee won't open or save `path` as a document, if it won't.
+pub fn not_a_document(path: &Path) -> Option<String> {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    (!is_document(path)).then(|| format!("{name} is not a Rin document: rinee opens and saves only .rin files."))
+}
+
+/// Reads a document: UTF-8 text, its line endings made `\n` and a byte
+/// order mark dropped, as rinc reads Rin.
 pub fn read_document(path: &Path) -> Result<String, String> {
+    if let Some(e) = not_a_document(path) {
+        return Err(e);
+    }
     let size = fs::metadata(path).map_err(|e| format!("Cannot open {}: {e}", path.display()))?.len();
     if size > MAX_DOCUMENT_BYTES {
         let mb = |n: u64| n.div_ceil(1024 * 1024);
@@ -27,72 +40,18 @@ pub fn read_document(path: &Path) -> Result<String, String> {
         ));
     }
     let bytes = fs::read(path).map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
-    let text = decode(bytes).ok_or_else(|| format!("{} is not a text file", path.display()))?;
+    let text = String::from_utf8(bytes)
+        .ok()
+        .filter(|t| !t.contains('\0'))
+        .ok_or_else(|| format!("{} is not UTF-8 text", path.display()))?;
     let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
     Ok(text.replace("\r\n", "\n").replace('\r', "\n"))
 }
 
-/// Whether the file at `path` ends its lines with `\r\n`, as Windows
-/// editors write them, judged by its first line: saving keeps them so, and
-/// a Windows file doesn't change on every line when edited here.
-pub fn uses_crlf(path: &Path) -> bool {
-    use std::io::{BufRead, BufReader, Read};
-    let Ok(f) = fs::File::open(path) else { return false };
-    let mut head = Vec::new();
-    if BufReader::new(f.take(1 << 16)).read_until(b'\n', &mut head).is_err() || head.pop() != Some(b'\n') {
-        return false;
-    }
-    // In UTF-16 a zero byte sits between `\r` and `\n`.
-    if head.last() == Some(&0) {
-        head.pop();
-    }
-    head.last() == Some(&b'\r')
-}
-
-/// Whether the file at `path` is UTF-8 starting with a byte order mark, as
-/// some Windows programs write it: saving keeps the mark.
-pub fn starts_with_bom(path: &Path) -> bool {
-    use std::io::Read;
-    let mut head = [0u8; 3];
-    fs::File::open(path).and_then(|mut f| f.read_exact(&mut head)).is_ok() && head == [0xef, 0xbb, 0xbf]
-}
-
-/// The text `bytes` hold; `None` for binary data.
-fn decode(bytes: Vec<u8>) -> Option<String> {
-    let utf16 = |be: bool| {
-        let units = bytes[2..]
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|&c| if be { u16::from_be_bytes(c) } else { u16::from_le_bytes(c) });
-        char::decode_utf16(units).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER)).collect()
-    };
-    match bytes.get(..2) {
-        Some([0xff, 0xfe]) => return Some(utf16(false)),
-        Some([0xfe, 0xff]) => return Some(utf16(true)),
-        _ => {}
-    }
-    if bytes.contains(&0) {
-        return None;
-    }
-    Some(String::from_utf8(bytes).unwrap_or_else(|e| windows_1252(e.as_bytes())))
-}
-
-/// Windows-1252: Latin-1, with punctuation such as curly quotes and dashes
-/// at 0x80-0x9F.
-fn windows_1252(bytes: &[u8]) -> String {
-    const HIGH: [char; 32] = [
-        '€', '\u{81}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{8d}', 'Ž', '\u{8f}', '\u{90}', '‘',
-        '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ', '\u{9d}', 'ž', 'Ÿ',
-    ];
-    bytes.iter().map(|&b| if (0x80..0xa0).contains(&b) { HIGH[usize::from(b - 0x80)] } else { char::from(b) }).collect()
-}
-
-/// When a file was last modified, in milliseconds since the Unix epoch.
-/// The folders and the documents (`.rin`, `.md`, `.markdown`) in `dir`,
-/// each by name as people sort them; hidden ones are left out.
+/// The folders and the documents in `dir`, each by name as people sort
+/// them; hidden ones are left out.
 pub fn folder_entries(dir: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
-    entries(dir, &|ext| matches!(ext, "rin" | "md" | "markdown"))
+    entries(dir, &|ext| ext == "rin")
 }
 
 /// The folders in `dir` and its files whose (lowercase) extension `keep`
@@ -156,7 +115,7 @@ fn natural_order(a: &str, b: &str) -> std::cmp::Ordering {
 /// most `limit` of them, nearer ones first, hidden folders and files left
 /// out, and no deeper than 8 folders.
 pub fn documents_under(dir: &Path, limit: usize) -> Vec<PathBuf> {
-    files_under(dir, limit, &|ext| matches!(ext, "rin" | "md" | "markdown"))
+    files_under(dir, limit, &|ext| ext == "rin")
 }
 
 /// The pictures in `dir` and the folders under it, as `documents_under`
@@ -204,8 +163,8 @@ pub fn create_document(dir: &Path) -> Result<PathBuf, String> {
     Err(format!("{} has too many untitled documents.", dir.display()))
 }
 
-/// Renames the file at `from` to `name` in the same folder, keeping its
-/// extension when `name` has none; returns the new path. Refuses a name
+/// Renames the document at `from` to `name` in the same folder, `.rin`
+/// added unless `name` ends in it; returns the new path. Refuses a name
 /// with a folder in it, and one another file already has (a change of
 /// case alone is allowed).
 pub fn rename_document(from: &Path, name: &str) -> Result<PathBuf, String> {
@@ -213,12 +172,11 @@ pub fn rename_document(from: &Path, name: &str) -> Result<PathBuf, String> {
     if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\']) {
         return Err(format!("“{name}” cannot be a file name."));
     }
-    let mut to = from.with_file_name(name);
-    if to.extension().is_none()
-        && let Some(ext) = from.extension()
-    {
-        to.set_extension(ext);
-    }
+    let to = if is_document(Path::new(name)) {
+        from.with_file_name(name)
+    } else {
+        from.with_file_name(format!("{name}.rin"))
+    };
     if to == from {
         return Ok(to);
     }
@@ -232,6 +190,7 @@ pub fn rename_document(from: &Path, name: &str) -> Result<PathBuf, String> {
     Ok(to)
 }
 
+/// When a file was last modified, in milliseconds since the Unix epoch.
 pub fn modified_ms(path: &Path) -> Option<u64> {
     let t = fs::metadata(path).ok()?.modified().ok()?;
     Some(t.duration_since(std::time::UNIX_EPOCH).ok()?.as_millis() as u64)
@@ -355,7 +314,7 @@ fn save_asset(doc_path: &str, name: &str, bytes: &[u8]) -> Result<String, String
     Ok(format!("{ASSETS_DIR}/{}", path.file_name().unwrap_or_default().to_string_lossy()))
 }
 
-/// A file name safe in Markdown links and on every platform.
+/// A file name safe in Rin links and on every platform.
 fn sanitize_file_name(name: &str) -> String {
     let mut out = String::with_capacity(name.len());
     for c in name.chars() {
@@ -388,7 +347,7 @@ fn unique_path(dir: &Path, name: &str) -> PathBuf {
     (1..).map(|n| dir.join(format!("{stem}-{n}{ext}"))).find(|p| !p.exists()).expect("some name is free")
 }
 
-/// A relative path written with `/`, as Markdown links use.
+/// A relative path written with `/`, as Rin links use.
 fn relative_url(rel: &Path) -> String {
     rel.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/")
 }
@@ -489,26 +448,26 @@ mod tests {
 
     #[test]
     fn names_are_ordered_as_finder_orders_them() {
-        let mut names = ["ch10.md", "Ch2.md", "ch1.md", "b", "a10b", "a2b", "a02c", "ch2.md", "", "10", "9"];
+        let mut names = ["ch10.rin", "Ch2.rin", "ch1.rin", "b", "a10b", "a2b", "a02c", "ch2.rin", "", "10", "9"];
         names.sort_by(|a, b| natural_order(a, b));
-        assert_eq!(names, ["", "9", "10", "a2b", "a02c", "a10b", "b", "ch1.md", "Ch2.md", "ch2.md", "ch10.md"]);
+        assert_eq!(names, ["", "9", "10", "a2b", "a02c", "a10b", "b", "ch1.rin", "Ch2.rin", "ch2.rin", "ch10.rin"]);
     }
 
     #[test]
     fn lists_a_folders_folders_and_documents() {
         let d = temp_dir("beside");
-        for name in ["b.md", "A.rin", "c.markdown", "notes.TXT", ".hidden.md", "img.png", "Z.MD", "b10.md", "b9.md"] {
+        for name in ["b.rin", "A.rin", "c.md", "notes.txt", ".hidden.rin", "img.png", "Z.RIN", "b10.rin", "b9.rin"] {
             fs::write(d.join(name), "x").unwrap();
         }
-        for folder in ["folder.md", "Notes", ".git", "assets"] {
+        for folder in ["folder.rin", "Notes", ".git", "assets"] {
             fs::create_dir_all(d.join(folder)).unwrap();
         }
         let names = |list: Vec<PathBuf>| -> Vec<String> {
             list.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect()
         };
         let (folders, docs) = folder_entries(&d);
-        assert_eq!(names(folders), ["assets", "folder.md", "Notes"]);
-        assert_eq!(names(docs), ["A.rin", "b.md", "b9.md", "b10.md", "c.markdown", "Z.MD"]);
+        assert_eq!(names(folders), ["assets", "folder.rin", "Notes"]);
+        assert_eq!(names(docs), ["A.rin", "b.rin", "b9.rin", "b10.rin", "Z.RIN"]);
         assert_eq!(folder_entries(&d.join("missing")), (Vec::new(), Vec::new()));
         fs::remove_dir_all(d).ok();
     }
@@ -529,20 +488,24 @@ mod tests {
     #[test]
     fn renames_a_document_in_its_folder() {
         let d = temp_dir("rename");
-        let a = d.join("a.md");
+        let a = d.join("a.rin");
         fs::write(&a, "x").unwrap();
-        fs::write(d.join("taken.md"), "y").unwrap();
+        fs::write(d.join("taken.rin"), "y").unwrap();
         let b = rename_document(&a, " b ").unwrap();
-        assert_eq!(b, d.join("b.md"));
+        assert_eq!(b, d.join("b.rin"));
         assert!(!a.exists() && fs::read_to_string(&b).unwrap() == "x");
-        let c = rename_document(&b, "c.markdown").unwrap();
-        assert_eq!(c, d.join("c.markdown"));
-        assert!(rename_document(&c, "taken.md").unwrap_err().contains("“taken.md” is already"));
+        // A name stays a Rin document's, whatever it ends in.
+        let c = rename_document(&b, "v1.2").unwrap();
+        assert_eq!(c, d.join("v1.2.rin"));
+        assert_eq!(rename_document(&c, "notes.md").unwrap(), d.join("notes.md.rin"));
+        let c = rename_document(&d.join("notes.md.rin"), "c.rin").unwrap();
+        assert_eq!(c, d.join("c.rin"));
+        assert!(rename_document(&c, "taken").unwrap_err().contains("“taken.rin” is already"));
         for bad in ["", "x/y", "..", "a\\b"] {
             assert!(rename_document(&c, bad).is_err(), "{bad}");
         }
-        let upper = rename_document(&c, "C.markdown").unwrap();
-        assert_eq!(upper.file_name().unwrap(), "C.markdown");
+        let upper = rename_document(&c, "C.rin").unwrap();
+        assert_eq!(upper.file_name().unwrap(), "C.rin");
         assert!(upper.exists());
         fs::remove_dir_all(d).ok();
     }
@@ -550,7 +513,7 @@ mod tests {
     #[test]
     fn finds_documents_in_folders_below() {
         let d = temp_dir("under");
-        for f in ["a.md", "x/b.md", "x/y/c.rin", ".hidden/d.md", "x/notes.txt", "x/Shot.PNG", "img/a.svg"] {
+        for f in ["a.rin", "x/b.rin", "x/y/c.rin", ".hidden/d.rin", "x/notes.md", "x/Shot.PNG", "img/a.svg"] {
             let p = d.join(f);
             fs::create_dir_all(p.parent().unwrap()).unwrap();
             fs::write(p, "x").unwrap();
@@ -558,8 +521,8 @@ mod tests {
         let rel = |l: Vec<PathBuf>| -> Vec<String> {
             l.iter().map(|p| p.strip_prefix(&d).unwrap().to_string_lossy().replace('\\', "/")).collect()
         };
-        assert_eq!(rel(documents_under(&d, 10)), ["a.md", "x/b.md", "x/y/c.rin"]);
-        assert_eq!(rel(documents_under(&d, 2)), ["a.md", "x/b.md"]);
+        assert_eq!(rel(documents_under(&d, 10)), ["a.rin", "x/b.rin", "x/y/c.rin"]);
+        assert_eq!(rel(documents_under(&d, 2)), ["a.rin", "x/b.rin"]);
         assert_eq!(rel(images_under(&d, 10)), ["img/a.svg", "x/Shot.PNG"]);
         fs::remove_dir_all(d).ok();
     }
@@ -585,7 +548,7 @@ mod tests {
     #[test]
     fn pasted_images_go_to_the_assets_folder() {
         let dir = temp_dir("assets");
-        let doc = dir.join("doc.md").to_string_lossy().into_owned();
+        let doc = dir.join("doc.rin").to_string_lossy().into_owned();
         let url = format!("data:image/png;base64,{}", base64(b"png-bytes"));
         assert_eq!(save_image_data(&doc, "image.png", &url).unwrap(), "assets/image.png");
         assert_eq!(save_image_data(&doc, "image.png", &url).unwrap(), "assets/image-1.png");
@@ -602,7 +565,7 @@ mod tests {
         fs::write(dir.join("figs/a b.png"), b"a").unwrap();
         fs::write(outside.join("chart.svg"), b"<svg/>").unwrap();
         fs::write(outside.join("notes.txt"), b"x").unwrap();
-        let doc = dir.join("doc.md").to_string_lossy().into_owned();
+        let doc = dir.join("doc.rin").to_string_lossy().into_owned();
         assert_eq!(import_image(&doc, &dir.join("figs/a b.png")).unwrap(), "figs/a b.png");
         assert_eq!(import_image(&doc, &outside.join("chart.svg")).unwrap(), "assets/chart.svg");
         assert_eq!(fs::read(dir.join("assets/chart.svg")).unwrap(), b"<svg/>");
@@ -628,66 +591,43 @@ mod tests {
     }
 
     #[test]
-    fn windows_line_endings_are_noticed() {
-        let dir = std::env::temp_dir().join(format!("rinee-crlf-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        let file = |name: &str, bytes: &[u8]| {
-            let p = dir.join(name);
-            fs::write(&p, bytes).unwrap();
-            uses_crlf(&p)
-        };
-        assert!(file("w.md", b"# Hi\r\nthere\n"));
-        assert!(!file("u.md", b"# Hi\nthere\r\n"));
-        assert!(!file("one.md", b"no line end"));
-        let le: Vec<u8> = [0xff, 0xfe].into_iter().chain("a\r\nb".encode_utf16().flat_map(u16::to_le_bytes)).collect();
-        let be: Vec<u8> = [0xfe, 0xff].into_iter().chain("a\r\nb".encode_utf16().flat_map(u16::to_be_bytes)).collect();
-        assert!(file("le.md", &le) && file("be.md", &be));
-        assert!(!uses_crlf(&dir.join("missing.md")));
-        let p = dir.join("bom.md");
-        fs::write(&p, "\u{feff}# Hi").unwrap();
-        assert!(starts_with_bom(&p) && !starts_with_bom(&dir.join("w.md")) && !starts_with_bom(&dir.join("le.md")));
-        fs::remove_dir_all(dir).ok();
-    }
-
-    #[test]
     fn reading_normalizes_line_endings_and_bom() {
         let d = temp_dir("read");
-        let p = d.join("a.md");
+        let p = d.join("a.rin");
         fs::write(&p, "\u{feff}a\r\nb\rc").unwrap();
         assert_eq!(read_document(&p).unwrap(), "a\nb\nc");
         fs::remove_dir_all(d).ok();
     }
 
     #[test]
-    fn reading_decodes_older_text() {
+    fn reading_takes_only_utf8_text() {
         let d = temp_dir("encodings");
         let read = |name: &str, bytes: &[u8]| {
             let p = d.join(name);
             fs::write(&p, bytes).unwrap();
             read_document(&p)
         };
-        // Windows-1252, as older editors saved: "Café – “ok”".
-        assert_eq!(read("w.md", b"Caf\xe9 \x96 \x93ok\x94\r\n").unwrap(), "Café – “ok”\n");
-        // UTF-16 with its byte order mark, both ways round.
-        let le: Vec<u8> = [0xff, 0xfe].into_iter().chain("é\r\n€".encode_utf16().flat_map(u16::to_le_bytes)).collect();
-        let be: Vec<u8> = [0xfe, 0xff].into_iter().chain("é\r\n€".encode_utf16().flat_map(u16::to_be_bytes)).collect();
-        assert_eq!(read("le.md", &le).unwrap(), "é\n€");
-        assert_eq!(read("be.md", &be).unwrap(), "é\n€");
+        assert_eq!(read("u.rin", "Café – “ok”".as_bytes()).unwrap(), "Café – “ok”");
+        // Windows-1252, UTF-16 and binary data are not Rin documents.
+        let utf16: Vec<u8> = [0xff, 0xfe].into_iter().chain("é".encode_utf16().flat_map(u16::to_le_bytes)).collect();
+        for (name, bytes) in
+            [("w.rin", &b"Caf\xe9"[..]), ("le.rin", &utf16), ("x.rin", b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR")]
+        {
+            let err = read(name, bytes).unwrap_err();
+            assert!(err.ends_with(&format!("{name} is not UTF-8 text")), "{err}");
+        }
         // Nor is a huge one (a log, a data dump): it would hang the editor.
-        let big = d.join("big.md");
+        let big = d.join("big.rin");
         fs::File::create(&big).unwrap().set_len(MAX_DOCUMENT_BYTES + 1).unwrap();
         let err = read_document(&big).unwrap_err();
-        assert!(err.ends_with("big.md is too large to open (21 MB; rinee opens documents up to 20 MB)."), "{err}");
-        // A binary file is no document.
-        let err = read("x.md", b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR").unwrap_err();
-        assert!(err.ends_with("x.md is not a text file"), "{err}");
+        assert!(err.ends_with("big.rin is too large to open (21 MB; rinee opens documents up to 20 MB)."), "{err}");
         fs::remove_dir_all(d).ok();
     }
 
     #[test]
     fn atomic_write_replaces_contents() {
         let d = temp_dir("write");
-        let p = d.join("a.md");
+        let p = d.join("a.rin");
         fs::write(&p, "old").unwrap();
         write_atomic(&p, b"new").unwrap();
         assert_eq!(fs::read_to_string(&p).unwrap(), "new");
@@ -700,10 +640,10 @@ mod tests {
     fn atomic_write_goes_through_symbolic_links() {
         let d = temp_dir("link");
         fs::create_dir_all(d.join("real")).unwrap();
-        let real = d.join("real/notes.md");
+        let real = d.join("real/notes.rin");
         fs::write(&real, "old").unwrap();
-        let link = d.join("notes.md");
-        std::os::unix::fs::symlink("real/notes.md", &link).unwrap();
+        let link = d.join("notes.rin");
+        std::os::unix::fs::symlink("real/notes.rin", &link).unwrap();
         write_atomic(&link, b"new").unwrap();
         assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), "the link was replaced");
         assert_eq!(fs::read_to_string(&real).unwrap(), "new");
@@ -716,7 +656,7 @@ mod tests {
     fn atomic_write_keeps_permissions_and_read_only_files() {
         use std::os::unix::fs::PermissionsExt;
         let d = temp_dir("perms");
-        let p = d.join("shared.md");
+        let p = d.join("shared.rin");
         fs::write(&p, "old").unwrap();
         fs::set_permissions(&p, fs::Permissions::from_mode(0o664)).unwrap();
         write_atomic(&p, b"new").unwrap();
@@ -742,7 +682,7 @@ mod tests {
     fn images_resolve_relative_to_document() {
         let d = temp_dir("img");
         fs::write(d.join("my pic.svg"), "<svg/>").unwrap();
-        let doc = d.join("doc.md");
+        let doc = d.join("doc.rin");
         let src = image_src(doc.to_str(), "my%20pic.svg").unwrap();
         assert!(src.starts_with("data:image/svg+xml;base64,"));
         let missing = image_src(doc.to_str(), "missing.png").unwrap_err();

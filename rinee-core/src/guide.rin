@@ -8,8 +8,8 @@ toc: true
 Formatting shows as you type; its marks come back when the caret is near.
 Write **bold**, *italic*, `code`, ~~struck~~ and ==highlighted== text,
 subscripts and superscripts such as H~2~O and 12 m^2^ (no spaces inside), or a
-[link](https://typst.app "Typst's site") (⌘-click opens it; its title shows on
-hover). An address in angle brackets, like <https://typst.app> or
+[link](https://example.org "An example site") (⌘-click opens it; its title
+shows on hover). An address in angle brackets, like <https://example.org> or
 <you@example.com>, links to itself. A link to `#` and a heading's
 label or words goes to that heading: [math](#sec-math), [tables](#tables-and-figures);
 typing `](#` suggests them.
@@ -28,9 +28,8 @@ with {bg:yellow}bg:{/}.
 
 Formulas read the way they look: `x^2` is $x^2$, `a/b` is $a/b$ and
 `@sqrt(x)` is $@sqrt(x)$. Names start with `@`, as in $@alpha + @beta$, and
-`@(…)` groups without being drawn: $e^@(i@pi) = -1$. Pasted LaTeX, like
-`\frac{a}{b}`, turns into Rin math with **Format › Convert LaTeX Math**. A
-labeled block is numbered:
+`@(…)` groups without being drawn: $e^@(i@pi) = -1$. A labeled block is
+numbered:
 
 $$
 @sum_@(n=0)^@infinity r^n = 1/@(1 - r)
@@ -89,11 +88,10 @@ Footnotes go anywhere[^where].
 
 Front matter between `---` lines sets `title`, `subtitle`, `author`,
 `date`, `toc`, `numbering`, `paper`, `lang`, `font` and `fontsize`. With
-`bibliography: refs.bib`, `@key` cites an entry of that file in the PDF; `citation-style: apa` changes
-how.
+`bibliography: refs.bib`, an `@key` matching no label names an entry of
+that file; the PDF writes it as `@key` for now.
 
-`\newpage` on a line of its own starts a new page in the PDF and Word
-file, as here:
+`\newpage` on a line of its own starts a new page in the PDF, as here:
 
 \newpage
 
@@ -103,5 +101,5 @@ fn main() {
 }
 ```
 
-⇧⌘E exports to PDF, ⌥⌘C copies as rich text for mail, ⌘/ shows all the
-Rin source at once, and the Insert menu adds tables, math, callouts and more.
+⇧⌘E exports to PDF, ⌘/ shows all the Rin source at once, and the Insert
+menu adds tables, math, callouts and more.

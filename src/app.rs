@@ -931,10 +931,10 @@ async fn save(save_as: bool) -> bool {
     let path = match current.clone().filter(|_| !save_as) {
         Some(p) => p,
         None => {
-            // A new document is a rinee document; Save As keeps the file's own
-            // name and extension (a `.md` stays `.md`).
+            // Save As offers the file's own name; a new document gets one
+            // from its title.
             let default = current.unwrap_or_else(|| current_default_name(".rin"));
-            match tauri::pick_save(tauri::MARKDOWN, Some(default), "Save Document").await {
+            match tauri::pick_save(tauri::RIN, Some(default), "Save Document").await {
                 Some(p) => p,
                 None => return false,
             }
@@ -1163,7 +1163,7 @@ thread_local! {
 /// exported before.
 async fn export_pdf(ui: Ui, again: bool) {
     let Some(ed) = editor() else { return };
-    let (markdown, doc_path) = {
+    let (source, doc_path) = {
         let ed = ed.borrow();
         (ed.text().to_owned(), ed.path().map(str::to_owned))
     };
@@ -1181,13 +1181,13 @@ async fn export_pdf(ui: Ui, again: bool) {
     #[derive(Serialize)]
     #[serde(rename_all = "camelCase")]
     struct Args {
-        markdown: String,
+        source: String,
         doc_path: Option<String>,
         out_path: String,
     }
     ui.busy.set(Some("Exporting PDF…"));
     let result: Result<Vec<String>, String> =
-        tauri::invoke("export_pdf", &Args { markdown, doc_path: doc_path.clone(), out_path: out.clone() }).await;
+        tauri::invoke("export_pdf", &Args { source, doc_path: doc_path.clone(), out_path: out.clone() }).await;
     ui.busy.set(None);
     if result.is_ok() {
         LAST_EXPORT.set(Some((doc_path, out.clone())));
@@ -1202,151 +1202,26 @@ async fn export_pdf(ui: Ui, again: bool) {
 /// Prints the document as its PDF export.
 async fn print(ui: Ui) {
     let Some(ed) = editor() else { return };
-    let (markdown, doc_path) = {
+    let (source, doc_path) = {
         let ed = ed.borrow();
         (ed.text().to_owned(), ed.path().map(str::to_owned))
     };
     #[derive(Serialize)]
     #[serde(rename_all = "camelCase")]
     struct Args {
-        markdown: String,
+        source: String,
         doc_path: Option<String>,
         title: String,
     }
     let title = file_name(doc_path.as_deref());
     ui.busy.set(Some("Preparing to print…"));
-    let result: Result<Vec<String>, String> = tauri::invoke("print_pdf", &Args { markdown, doc_path, title }).await;
+    let result: Result<Vec<String>, String> = tauri::invoke("print_pdf", &Args { source, doc_path, title }).await;
     ui.busy.set(None);
     match result {
         Ok(warnings) if warnings.is_empty() => {}
         Ok(warnings) => flash(ui, format!("Printing with {} warning(s): {}", warnings.len(), warnings.join("; "))),
         Err(e) => tauri::show_error("Cannot print", &e).await,
     }
-}
-
-/// Saves the document as a standalone web page, its formulas drawn and its
-/// images found from wherever the page is saved.
-async fn export_html(ui: Ui) {
-    struct Page<'a> {
-        ed: &'a crate::editor::Editor,
-        out: &'a str,
-    }
-    impl rinee_core::export::PageResources for Page<'_> {
-        // Images are found from wherever the page is saved.
-        fn image_url(&self, url: &str) -> String {
-            match self.ed.path() {
-                Some(doc) => rinee_core::export::rebase_image(url, doc, self.out),
-                None => url.to_owned(),
-            }
-        }
-    }
-    let Some(ed) = editor() else { return };
-    let Some(out) = tauri::pick_save(tauri::HTML, Some(current_default_name(".html")), "Export HTML").await else {
-        return;
-    };
-    let html = {
-        let ed = ed.borrow();
-        rinee_core::export::to_html_page(&rinee_core::parse(ed.text()), &Page { ed: &ed, out: &out })
-    };
-    #[derive(Serialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Args<'a> {
-        path: &'a str,
-        text: &'a str,
-        expected_modified: Option<u64>,
-    }
-    let args = Args { path: &out, text: &html, expected_modified: None };
-    match tauri::invoke::<_, Option<u64>>("write_file", &args).await {
-        Ok(_) => flash(ui, format!("Exported {}", file_name(Some(&out)))),
-        Err(e) => tauri::show_error("HTML export failed", &e).await,
-    }
-}
-
-/// Saves the document as Markdown other tools read, rinee's own syntax
-/// rewritten.
-async fn export_markdown(ui: Ui) {
-    let Some(ed) = editor() else { return };
-    // A document saved as Markdown isn't offered its own file.
-    let doc_path = ed.borrow().path().map(str::to_owned);
-    let mut name = current_default_name(".md");
-    if doc_path.as_deref() == Some(name.as_str()) {
-        name = current_default_name(" (exported).md");
-    }
-    let Some(out) = tauri::pick_save(tauri::STANDARD_MARKDOWN, Some(name), "Export Markdown").await else { return };
-    let text = ed.borrow().text().to_owned();
-    let md = rinee_core::markdown::export(&text, &rinee_core::parse(&text), &|url| match &doc_path {
-        Some(doc) => rinee_core::export::rebase_image(url, doc, &out),
-        None => url.to_owned(),
-    });
-    #[derive(Serialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Args<'a> {
-        path: &'a str,
-        text: &'a str,
-        expected_modified: Option<u64>,
-    }
-    let args = Args { path: &out, text: &md, expected_modified: None };
-    match tauri::invoke::<_, Option<u64>>("write_file", &args).await {
-        Ok(_) => flash(ui, format!("Exported {}", file_name(Some(&out)))),
-        Err(e) => tauri::show_error("Markdown export failed", &e).await,
-    }
-}
-
-/// Saves the document as a Word file.
-async fn export_docx(ui: Ui) {
-    let Some(ed) = editor() else { return };
-    let Some(out) = tauri::pick_save(tauri::DOCX, Some(current_default_name(".docx")), "Export Word").await else {
-        return;
-    };
-    #[derive(Serialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Args<'a> {
-        markdown: &'a str,
-        doc_path: Option<&'a str>,
-        out_path: &'a str,
-    }
-    let (markdown, doc_path) = {
-        let ed = ed.borrow();
-        (ed.text().to_owned(), ed.path().map(str::to_owned))
-    };
-    let args = Args { markdown: &markdown, doc_path: doc_path.as_deref(), out_path: &out };
-    ui.busy.set(Some("Exporting Word…"));
-    let result = tauri::invoke::<_, ()>("export_docx", &args).await;
-    ui.busy.set(None);
-    match result {
-        Ok(()) => flash(ui, format!("Exported {}", file_name(Some(&out)))),
-        Err(e) => tauri::show_error("Word export failed", &e).await,
-    }
-}
-
-/// Saves the Typst source the PDF is made from, to go on in Typst.
-async fn export_typst(ui: Ui) {
-    let Some(ed) = editor() else { return };
-    let Some(out) = tauri::pick_save(tauri::TYPST, Some(current_default_name(".typ")), "Export Typst").await else {
-        return;
-    };
-    let (markdown, doc_path) = {
-        let ed = ed.borrow();
-        (ed.text().to_owned(), ed.path().map(str::to_owned))
-    };
-    #[derive(Serialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Args {
-        markdown: String,
-        out_path: String,
-    }
-    if let Err(e) = tauri::invoke::<_, ()>("export_typst", &Args { markdown, out_path: out.clone() }).await {
-        return tauri::show_error("Typst export failed", &e).await;
-    }
-    // Images and the bibliography are named relative to the document.
-    let folder = |p: &str| p.rfind(['/', '\\']).map(|i| p[..i].to_owned());
-    let message = match doc_path.as_deref() {
-        Some(doc) if folder(doc) != folder(&out) => {
-            format!("Exported {}: keep it beside the document to find its images", file_name(Some(&out)))
-        }
-        _ => format!("Exported {}", file_name(Some(&out))),
-    };
-    flash(ui, message);
 }
 
 /// An image to add to the document.
@@ -1406,7 +1281,7 @@ async fn add_images(ui: Ui, images: Vec<ImageSource>) {
 }
 
 /// Files dropped on the window: images are linked where they land, a
-/// Markdown file is opened.
+/// Rin document is opened.
 fn on_drop(ui: Ui, payload: JsValue) {
     #[derive(serde::Deserialize)]
     struct Position {
@@ -1497,7 +1372,7 @@ fn on_menu(ui: Ui, id: &str) {
             }
         }),
         "open" => spawn_local(async move {
-            if let Some(path) = tauri::pick_open(tauri::MARKDOWN).await {
+            if let Some(path) = tauri::pick_open(tauri::RIN).await {
                 open_here_or_new_window(path).await;
             }
         }),
@@ -1535,18 +1410,14 @@ fn on_menu(ui: Ui, id: &str) {
         }
         "export_pdf" => spawn_local(export_pdf(ui, false)),
         "export_pdf_again" => spawn_local(export_pdf(ui, true)),
-        "export_html" => spawn_local(export_html(ui)),
-        "export_markdown" => spawn_local(export_markdown(ui)),
         "show_in_folder" => spawn_local(show_in_folder(ui)),
         "revert" => spawn_local(revert(ui)),
-        "export_docx" => spawn_local(export_docx(ui)),
         "open_custom_css" => spawn_local(async {
             if let Err(e) = tauri::invoke::<_, ()>("open_custom_css", &()).await {
                 tauri::show_error("Cannot open custom.css", &e).await;
             }
         }),
         "print" => spawn_local(print(ui)),
-        "export_typst" => spawn_local(export_typst(ui)),
         // Closing the only window quits.
         "quit" => spawn_local(close_window()),
         "undo" => ed.borrow_mut().undo(),
@@ -1578,20 +1449,6 @@ fn on_menu(ui: Ui, id: &str) {
             if !ed.borrow_mut().table_edit(op) {
                 flash(ui, "Put the caret in a table. Its header stays first, and its last column stays.".to_owned());
             }
-        }
-        "convert_latex" => {
-            let (n, unknown) = ed.borrow_mut().convert_latex_math();
-            let done = match n {
-                0 => String::new(),
-                1 => "Converted 1 formula. ".to_owned(),
-                n => format!("Converted {n} formulas. "),
-            };
-            let msg = match (n, unknown.as_slice()) {
-                (0, []) => "No LaTeX math to convert here.".to_owned(),
-                (_, []) => done.trim_end().to_owned(),
-                (_, problems) => format!("{done}Left as written: {}.", problems.join("; ")),
-            };
-            flash(ui, msg);
         }
         "format_table" => {
             if !ed.borrow_mut().format_table() {
@@ -1641,32 +1498,6 @@ fn on_menu(ui: Ui, id: &str) {
         "replace" => ui.find.show(true),
         "find_next" => ui.find.step(false),
         "find_previous" => ui.find.step(true),
-        "copy_rich" | "copy_html" => {
-            if let Err((html, text)) = Editor::copy_rich(&ed, id == "copy_html") {
-                spawn_local(async move {
-                    #[derive(Serialize)]
-                    struct Args {
-                        html: String,
-                        text: String,
-                    }
-                    let written = if !html.is_empty() {
-                        tauri::invoke::<_, ()>("write_clipboard_html", &Args { html, text }).await.is_ok()
-                    } else {
-                        !text.is_empty()
-                            && tauri::invoke::<_, ()>("write_clipboard_text", &Args { html, text }).await.is_ok()
-                    };
-                    if !written {
-                        flash(ui, "Couldn't copy.".to_owned());
-                    }
-                });
-            }
-        }
-        "paste_plain" => spawn_local(async move {
-            match tauri::invoke::<_, String>("clipboard_text", &()).await {
-                Ok(text) => ed.borrow_mut().paste_text(&text),
-                Err(_) => flash(ui, "There's no text to paste.".to_owned()),
-            }
-        }),
         "move_line_up" => ed.borrow_mut().move_lines(true),
         "move_line_down" => ed.borrow_mut().move_lines(false),
         "move_section_up" | "move_section_down" => {
