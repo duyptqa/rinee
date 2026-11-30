@@ -58,7 +58,17 @@ pub fn to_pdf_with(doc: &Document, res: &dyn PdfResources) -> Result<Exported, V
         None
     } else {
         match rinpdf::pdf(&lowered) {
-            Ok(pdf) => Some(pdf),
+            Ok(pdf) => {
+                for &c in &pdf.missing {
+                    let d = Diagnostic::warning(
+                        first_place(doc, c),
+                        format!("no font has “{c}” (U+{:04X}); the PDF shows a box", u32::from(c)),
+                    )
+                    .help("set a `font` that has it in the front matter");
+                    diagnostics.push(d);
+                }
+                Some(pdf.bytes)
+            }
             Err(e) => {
                 diagnostics.push(Diagnostic::error(font_span(doc), e.to_string()));
                 None
@@ -70,6 +80,45 @@ pub fn to_pdf_with(doc: &Document, res: &dyn PdfResources) -> Result<Exported, V
         Some(pdf) => Ok(Exported { pdf, warnings: diagnostics }),
         None => Err(diagnostics),
     }
+}
+
+/// Where `c` first appears in `doc`'s text: in its source when the text is
+/// as written, else the run of text holding it; the document's start if
+/// only rinee's own words have it.
+fn first_place(doc: &Document, c: char) -> Span {
+    let within = |text: &str, span: &Span| {
+        let at = text.find(c)?;
+        Some(match text.len() == span.len() {
+            true => span.start + at..span.start + at + c.len_utf8(),
+            false => span.clone(),
+        })
+    };
+    let in_math = |math: &str, lines: &[Span]| {
+        let at = math.find(c)?;
+        Some(rinc::math::in_source(lines, at)..rinc::math::in_source(lines, at + c.len_utf8()))
+    };
+    let mut places: Vec<Span> = Vec::new();
+    for e in doc.front_matter.iter().flat_map(|f| &f.entries) {
+        places.extend(within(&e.value, &e.value_span));
+    }
+    each_block(&doc.blocks, &mut |b| match &b.kind {
+        BlockKind::CodeBlock { code, code_span, .. } => places.extend(within(code, code_span)),
+        BlockKind::MathBlock { math, lines, .. } => places.extend(in_math(math, lines)),
+        _ => {}
+    });
+    each_inline(&doc.blocks, &mut |i| {
+        places.extend(match &i.kind {
+            InlineKind::Text(t) => within(t, &i.span),
+            InlineKind::Escape(e) => (*e == c).then(|| i.span.clone()),
+            InlineKind::Code { code, content } => within(code, content),
+            InlineKind::Math { math, content } => in_math(math, std::slice::from_ref(content)),
+            InlineKind::Image { alt, title, .. } => {
+                (alt.contains(c) || title.as_ref().is_some_and(|t| t.contains(c))).then(|| i.span.clone())
+            }
+            _ => None,
+        })
+    });
+    places.into_iter().min_by_key(|p| p.start).unwrap_or(0..0)
 }
 
 /// Where the front matter names the font, or the document's start.
@@ -109,7 +158,8 @@ pub fn lower_with(doc: &Document, res: &dyn PdfResources) -> pdf::Document {
 }
 
 /// `doc` as rinpdf's document, with what `res` provides, and what it
-/// couldn't provide: images that can't be read or drawn.
+/// couldn't provide: images that can't be read or drawn, and formulas it
+/// can't typeset.
 fn lower_checked(doc: &Document, res: &dyn PdfResources) -> (pdf::Document, Vec<Diagnostic>) {
     let fm = doc.front_matter.as_ref();
     let get = |key| fm.and_then(|f| f.get(key)).map(str::trim).filter(|v| !v.is_empty()).map(str::to_owned);
@@ -202,11 +252,26 @@ struct Lower<'a> {
     /// The text's size, in points: an `em` of an image's size.
     em: f32,
     res: &'a dyn PdfResources,
-    /// What the resources couldn't provide.
+    /// What the resources couldn't provide, and what the PDF can't set.
     diagnostics: RefCell<Vec<Diagnostic>>,
 }
 
 impl Lower<'_> {
+    /// The formula `math`, written on `lines` of the source, for rinpdf; set
+    /// as written, with an error, if the PDF can't typeset it yet. (Every
+    /// formula that parses is typeset today: this keeps a gap, should one
+    /// open, from passing quietly.)
+    fn formula(&self, math: &str, display: bool, lines: &[crate::ast::Span]) -> pdf::Formula {
+        let (formula, untypeset) = crate::math::typeset(math, display);
+        if let Some(part) = untypeset {
+            let at = rinc::math::in_source(lines, part.start)..rinc::math::in_source(lines, part.end);
+            let d = Diagnostic::error(at, format!("the PDF can't typeset `{}` yet", &math[part]))
+                .help("write the formula with what the PDF typesets");
+            self.diagnostics.borrow_mut().push(d);
+        }
+        formula
+    }
+
     /// How the block starting at `b` is numbered where it stands.
     fn mark(&self, b: &Block) -> Option<&str> {
         self.numbering.blocks.get(&b.span.start).map(String::as_str)
@@ -272,8 +337,8 @@ impl Lower<'_> {
                 pdf::Block::Figure { path, image, width, height, caption: vec![pdf::Inline::Text(caption)] }
             }
             BlockKind::CodeBlock { code, .. } => pdf::Block::Code(code.clone()),
-            BlockKind::MathBlock { math, .. } => {
-                pdf::Block::Math { formula: crate::math::to_pdf(math, true), number: self.mark(b).map(str::to_owned) }
+            BlockKind::MathBlock { math, lines, .. } => {
+                pdf::Block::Math { formula: self.formula(math, true, lines), number: self.mark(b).map(str::to_owned) }
             }
             BlockKind::Quote(inner) => pdf::Block::Quote(self.blocks(inner)),
             BlockKind::List(list) => {
@@ -381,7 +446,9 @@ impl Lower<'_> {
                 self.skip(code.chars().last());
                 pdf::Inline::Code(code.clone())
             }
-            InlineKind::Math { math, .. } => pdf::Inline::Math(crate::math::to_pdf(math, false)),
+            InlineKind::Math { math, content } => {
+                pdf::Inline::Math(self.formula(math, false, std::slice::from_ref(content)))
+            }
             InlineKind::Emph(c) => pdf::Inline::Emph(self.inlines(c)),
             InlineKind::Strong(c) => pdf::Inline::Strong(self.inlines(c)),
             InlineKind::Strike(c) => pdf::Inline::Strike(self.inlines(c)),
@@ -612,5 +679,22 @@ mod tests {
         assert!(ok.pdf.starts_with(b"%PDF"));
         assert_eq!(ok.warnings.len(), 1, "{:?}", ok.warnings);
         assert!(!ok.warnings[0].is_error());
+    }
+
+    #[test]
+    fn a_character_no_font_has_is_a_warning_where_it_first_is() {
+        let src = "---\ntitle: Crabs\n---\n\nA `🦀` crab, $\"ب\"$ and 🦀.\n\n```\nب 🦀\n```\n";
+        let ok = to_pdf(&crate::parse(src)).unwrap();
+        let places: Vec<(&str, String)> =
+            ok.warnings.iter().map(|d| (&src[d.span.clone()], d.message.clone())).collect();
+        assert_eq!(
+            places,
+            [
+                ("🦀", "no font has “🦀” (U+1F980); the PDF shows a box".to_owned()),
+                ("ب", "no font has “ب” (U+0628); the PDF shows a box".to_owned()),
+            ]
+        );
+        assert!(ok.warnings.iter().all(|d| !d.is_error()));
+        assert!(to_pdf(&crate::parse("Tiếng Việt, Ελληνικά, 日本語")).unwrap().warnings.is_empty());
     }
 }
