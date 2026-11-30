@@ -105,6 +105,10 @@ fn block(b: rin::Block) -> Block {
         rin::BlockKind::FootnoteDef { id, blocks: bs } => BlockKind::FootnoteDef { id, blocks: blocks(bs) },
         rin::BlockKind::ThematicBreak => BlockKind::ThematicBreak,
         rin::BlockKind::PageBreak => BlockKind::PageBreak,
+        rin::BlockKind::References => BlockKind::References,
+        rin::BlockKind::Source(s) => {
+            BlockKind::Source(Source { id: s.id, id_span: s.id_span, fields: s.fields.into_iter().map(arg).collect() })
+        }
     };
     Block { kind, span: b.span }
 }
@@ -151,6 +155,23 @@ fn inlines(is: Vec<rin::Inline>) -> Vec<Inline> {
     is.into_iter().map(inline).collect()
 }
 
+fn arg(a: rin::Arg) -> Arg {
+    Arg { key: a.key, value: value(a.value), span: a.span }
+}
+
+fn value(v: rin::Value) -> Value {
+    use rin::ValueKind as R;
+    let kind = match v.kind {
+        R::Name(n) => ValueKind::Name(n),
+        R::Str(s) => ValueKind::Str(s),
+        R::Number(n) => ValueKind::Number(n),
+        R::List(items) => ValueKind::List(items.into_iter().map(value).collect()),
+        R::Call { name, args } => ValueKind::Call { name, args: args.into_iter().map(arg).collect() },
+        R::Format(i) => ValueKind::Format(inlines(i)),
+    };
+    Value { kind, span: v.span }
+}
+
 fn inline(i: rin::Inline) -> Inline {
     use rin::InlineKind as R;
     let kind = match i.kind {
@@ -174,6 +195,17 @@ fn inline(i: rin::Inline) -> Inline {
         R::Link { url, title, children } => InlineKind::Link { url, title, children: inlines(children) },
         R::Image { url, alt, title, attrs, id } => InlineKind::Image { url, alt, title, attrs, id },
         R::Ref(l) => InlineKind::Ref(l),
+        R::Cite(cited) => InlineKind::Cite(
+            cited
+                .into_iter()
+                .map(|c| Cited {
+                    source: c.source,
+                    source_span: c.source_span,
+                    args: c.args.into_iter().map(arg).collect(),
+                    span: c.span,
+                })
+                .collect(),
+        ),
         R::FootnoteRef(id) => InlineKind::FootnoteRef(id),
     };
     Inline { kind, span: i.span }

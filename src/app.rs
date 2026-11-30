@@ -48,6 +48,7 @@ struct Ui {
     busy: RwSignal<Option<&'static str>>,
     find: Find,
     outline_open: RwSignal<bool>,
+    sources_open: RwSignal<bool>,
     files_open: RwSignal<bool>,
     /// What the Files panel shows.
     files: RwSignal<FileTree>,
@@ -212,6 +213,8 @@ fn apply_zoom(z: f64) {
 /// Where the outline sidebar's visibility is remembered.
 const OUTLINE_KEY: &str = "rinee.outline";
 const FILES_KEY: &str = "rinee.files";
+/// Where the Sources panel's visibility is remembered.
+const SOURCES_KEY: &str = "rinee.sources";
 /// Where the sidebars' widths, as last dragged, are remembered.
 const FILES_WIDTH_KEY: &str = "rinee.files.width";
 const OUTLINE_WIDTH_KEY: &str = "rinee.outline.width";
@@ -1503,6 +1506,14 @@ fn on_menu(ui: Ui, id: &str) {
                 let _ = store.set_item(OUTLINE_KEY, if open { "1" } else { "0" });
             }
         }
+        "toggle_sources" => {
+            let open = !ui.sources_open.get_untracked();
+            ui.sources_open.set(open);
+            show_setting("toggle_sources", open);
+            if let Some(store) = local_storage() {
+                let _ = store.set_item(SOURCES_KEY, if open { "1" } else { "0" });
+            }
+        }
         "find" => ui.find.show(false),
         "replace" => ui.find.show(true),
         "find_next" => ui.find.step(false),
@@ -1570,6 +1581,9 @@ pub fn App() -> impl IntoView {
         },
         outline_open: RwSignal::new(
             local_storage().and_then(|s| s.get_item(OUTLINE_KEY).ok().flatten()).as_deref() == Some("1"),
+        ),
+        sources_open: RwSignal::new(
+            local_storage().and_then(|s| s.get_item(SOURCES_KEY).ok().flatten()).as_deref() == Some("1"),
         ),
         files_open: RwSignal::new(
             local_storage().and_then(|s| s.get_item(FILES_KEY).ok().flatten()).as_deref() == Some("1"),
@@ -1746,6 +1760,76 @@ pub fn App() -> impl IntoView {
         }
     };
     let section = Memo::new(move |_| ui.status.with(|s| s.section));
+    let sources = Memo::new(move |_| ui.status.with(|s| s.sources.clone()));
+    let sources_query = RwSignal::new(String::new());
+    // The source being edited in the panel (`Some(None)` for a new one), and
+    // its declaration as edited so far.
+    let source_editing = RwSignal::new(None::<Option<String>>);
+    let source_text = RwSignal::new(String::new());
+    let open_source = move |id: Option<String>, text: String| {
+        source_text.set(text);
+        let new = id.is_none();
+        source_editing.set(Some(id));
+        request_animation_frame(move || {
+            let Some(el) = document().query_selector(".source-text").ok().flatten() else { return };
+            let area: web_sys::HtmlTextAreaElement = wasm_bindgen::JsCast::unchecked_into(el);
+            let _ = area.focus();
+            // A new source's id, to be typed over.
+            if new {
+                let _ = area.set_selection_range(8, 10);
+            }
+        });
+    };
+    let close_source = move || {
+        source_editing.set(None);
+        if let Some(ed) = editor() {
+            ed.borrow().focus();
+        }
+    };
+    let save_source = move || {
+        let (Some(target), Some(ed)) = (source_editing.get_untracked(), editor()) else { return };
+        let text = source_text.get_untracked();
+        if text.trim().is_empty() {
+            return;
+        }
+        if !ed.borrow_mut().set_source(target.as_deref(), text.trim()) {
+            flash(ui, format!("The source “{}” is no longer in the document.", target.unwrap_or_default()));
+        }
+        close_source();
+    };
+    let source_form = move |id: Option<String>| {
+        let actions = id.map(|id| {
+            let (go, gone) = (id.clone(), id);
+            view! {
+                <button class="source-goto" on:click=move |_| {
+                    source_editing.set(None);
+                    if let Some(ed) = editor() { ed.borrow_mut().go_to_source(&go); }
+                }>"Show"</button>
+                <button class="source-remove" title="Remove this source (⌘Z brings it back)" on:click=move |_| {
+                    if let Some(ed) = editor() { ed.borrow_mut().remove_source(&gone); }
+                    close_source();
+                }>"Remove"</button>
+            }
+        });
+        view! {
+            <div class="source-form">
+                <textarea class="source-text" rows="6" aria-label="Source declaration" spellcheck="false"
+                    autocomplete="off" autocapitalize="off" use:no_autocorrect
+                    prop:value=source_text.get_untracked()
+                    on:input=move |e| source_text.set(event_target_value(&e))
+                    on:keydown=move |e: web_sys::KeyboardEvent| match e.key().as_str() {
+                        "Enter" if e.meta_key() || e.ctrl_key() => { e.prevent_default(); save_source(); }
+                        "Escape" => { e.prevent_default(); close_source(); }
+                        _ => {}
+                    }></textarea>
+                <div class="source-actions">
+                    <button class="source-save" title="Save (⌘↩)" on:click=move |_| save_source()>"Save"</button>
+                    <button class="source-cancel" title="Cancel (Esc)" on:click=move |_| close_source()>"Cancel"</button>
+                    {actions}
+                </div>
+            </div>
+        }
+    };
     // The outline follows the caret: its section is kept in sight.
     Effect::new(move |_| {
         section.track();
@@ -1787,6 +1871,7 @@ pub fn App() -> impl IntoView {
     let show_sidebars = move || {
         show_setting("toggle_files", ui.files_open.get_untracked());
         show_setting("toggle_outline", ui.outline_open.get_untracked());
+        show_setting("toggle_sources", ui.sources_open.get_untracked());
     };
     show_sidebars();
     let _focus = window_event_listener(leptos::ev::focus, move |_| {
@@ -1810,6 +1895,7 @@ pub fn App() -> impl IntoView {
             ("g", true, false, _) => "find_next",
             ("g", true, true, _) => "find_previous",
             ("o", true, true, false) => "toggle_outline",
+            ("b", true, true, false) => "toggle_sources",
             ("=" | "+", true, _, false) => "zoom_in",
             ("-", true, false, false) => "zoom_out",
             ("0" | ")", true, true, false) => "zoom_reset",
@@ -2007,6 +2093,54 @@ pub fn App() -> impl IntoView {
                 <div class="scroller">
                     <div class="editor" node_ref=surface></div>
                 </div>
+                <Show when=move || ui.sources_open.get()>
+                    <aside class="sources" aria-label="Sources">
+                        <input class="sources-search" type="search" placeholder="Search sources" aria-label="Search sources"
+                            autocomplete="off" autocapitalize="off" spellcheck="false" use:no_autocorrect
+                            prop:value=move || sources_query.get()
+                            on:input=move |e| sources_query.set(event_target_value(&e))/>
+                        <button class="sources-add" title="Declare a new source"
+                            on:click=move |_| open_source(None, rinee_core::sources::TEMPLATE.to_owned())>
+                            "+ New Source"
+                        </button>
+                        {move || {
+                            let editing = source_editing.get();
+                            let all = sources.get();
+                            let new_form = (editing == Some(None)).then(|| source_form(None));
+                            if all.is_empty() {
+                                return view! {
+                                    {new_form}
+                                    <p class="outline-empty">"Sources declared with @source(…), at the document’s start, appear here."</p>
+                                }.into_any();
+                            }
+                            let query = sources_query.get();
+                            let shown: Vec<_> = all.into_iter().filter(|s| s.matches(&query)).collect();
+                            let none = shown.is_empty().then(|| view! { <p class="outline-empty">"No source matches."</p> });
+                            let items = shown
+                                .into_iter()
+                                .map(|s| {
+                                    let errors = (!s.errors.is_empty()).then(|| view! {
+                                        <ul class="source-errors">{s.errors.into_iter().map(|e| view! { <li>{e}</li> }).collect_view()}</ul>
+                                    });
+                                    if editing.as_ref().is_some_and(|e| e.as_deref() == Some(s.id.as_str())) {
+                                        return view! { {source_form(Some(s.id))} {errors} }.into_any();
+                                    }
+                                    let (id, declaration) = (s.id.clone(), s.declaration.clone());
+                                    view! {
+                                        <button class="source-item" class:uncited=!s.cited title="Edit this source"
+                                            on:click=move |_| open_source(Some(id.clone()), declaration.clone())>
+                                            <span class="source-id">{s.id}</span>
+                                            {(!s.cited).then(|| view! { <span class="source-uncited">"not cited"</span> })}
+                                            <span class="source-entry">{s.entry}</span>
+                                        </button>
+                                        {errors}
+                                    }.into_any()
+                                })
+                                .collect_view();
+                            view! { {new_form} {items} {none} }.into_any()
+                        }}
+                    </aside>
+                </Show>
             </div>
             <Show when=move || ui.rename.with(Option::is_some)>
                 <div class="picker quick" role="dialog" aria-label="Rename">

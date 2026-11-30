@@ -6,9 +6,11 @@
 //! images and fonts) add theirs where they run. The editor and the PDF
 //! export both start from `check`, so they agree on what is wrong.
 
+mod citations;
 mod front_matter;
 mod images;
 mod references;
+mod sources;
 
 pub use rinc::{Diagnostic, Severity};
 
@@ -20,6 +22,8 @@ pub fn check(doc: &Document) -> Vec<Diagnostic> {
     let mut out = doc.diagnostics.clone();
     front_matter::check(doc, &mut out);
     images::check(doc, &mut out);
+    sources::check(doc, &mut out);
+    citations::check(doc, &mut out);
     let numbering = crate::refs::numbering(doc);
     references::check(doc, &numbering, &mut out);
     sort(&mut out);

@@ -39,6 +39,8 @@ pub struct Status {
     /// How many errors and warnings the document has.
     pub errors: usize,
     pub warnings: usize,
+    /// The declared sources, for the Sources panel.
+    pub sources: Vec<rinee_core::sources::Listed>,
 }
 
 /// Labels offered while typing a reference, and where to show them.
@@ -138,6 +140,8 @@ pub struct Editor {
     piece_cache: HashMap<PieceKey, String>,
     /// Block numbers and what references point to, for showing them.
     numbering: refs::Numbering,
+    /// The citations and the list, in the citation style.
+    bibliography: rinee_core::cite::Bibliography,
     /// What is wrong with the document, in source order.
     diagnostics: Vec<rinee_core::Diagnostic>,
     /// The names `#anchor` links can use.
@@ -210,6 +214,7 @@ impl Editor {
                 images: HashMap::new(),
                 piece_cache: HashMap::new(),
                 numbering: refs::Numbering::default(),
+                bibliography: Default::default(),
                 diagnostics: Vec::new(),
                 anchors: Default::default(),
                 section: Default::default(),
@@ -463,6 +468,52 @@ impl Editor {
         self.sync_selection();
         edit::toggle_line_marker(&mut self.buf, marker);
         self.after_edit();
+    }
+
+    /// Where the source `id` is declared.
+    fn source_span(&mut self, id: &str) -> Option<std::ops::Range<usize>> {
+        self.parse();
+        let listed = rinee_core::sources::listed(self.buf.text(), &self.doc, &[]);
+        listed.into_iter().find(|s| s.id == id).map(|s| s.span)
+    }
+
+    /// Declares a source as `declaration` writes it: in place of the
+    /// source `id`'s declaration, or, without an id, after the other
+    /// sources. One undoable edit, the caret kept where it was in the text;
+    /// false if no source `id` is declared.
+    pub fn set_source(&mut self, id: Option<&str>, declaration: &str) -> bool {
+        self.sync_selection();
+        let edit = match id {
+            Some(id) => match self.source_span(id) {
+                Some(span) => (span, declaration.to_owned()),
+                None => return false,
+            },
+            None => {
+                self.parse();
+                rinee_core::sources::insertion(self.buf.text(), &self.doc, declaration)
+            }
+        };
+        rinee_core::sources::apply(&mut self.buf, edit);
+        self.render();
+        self.notify();
+        true
+    }
+
+    /// Removes the source `id`'s declaration, as one undoable edit.
+    pub fn remove_source(&mut self, id: &str) {
+        self.sync_selection();
+        let Some(span) = self.source_span(id) else { return };
+        let range = rinee_core::sources::removal(self.buf.text(), span);
+        rinee_core::sources::apply(&mut self.buf, (range, String::new()));
+        self.render();
+        self.notify();
+    }
+
+    /// Selects the source `id`'s declaration and shows it.
+    pub fn go_to_source(&mut self, id: &str) {
+        let Some(span) = self.source_span(id) else { return };
+        self.go_to(span.start);
+        self.select(span.start, span.end);
     }
 
     /// Inserts the block template `name` (see `rinee_core::templates`)
@@ -744,6 +795,7 @@ impl Editor {
             let diagnostics = self.all_diagnostics();
             let errors = diagnostics.iter().filter(|d| d.is_error()).count();
             f(Status {
+                sources: rinee_core::sources::listed(self.buf.text(), &self.doc, &self.diagnostics),
                 errors,
                 warnings: diagnostics.len() - errors,
                 completion,
@@ -781,6 +833,12 @@ impl Editor {
                 self.piece_cache.retain(|k, _| !k.1.contains("[^"));
             }
             self.numbering = numbering;
+            // A citation added or removed renumbers others anywhere.
+            let bibliography = rinee_core::cite::bibliography(&self.doc);
+            if bibliography.reading() != self.bibliography.reading() {
+                self.piece_cache.retain(|k, _| !k.1.contains("@cite(") && !k.1.contains("@references("));
+            }
+            self.bibliography = bibliography;
             let anchors = outline::anchors(&self.doc);
             // A heading renamed anywhere changes which links reach one.
             if anchors != self.anchors {
@@ -815,6 +873,7 @@ impl Editor {
             math: &self.math,
             images: &self.images,
             numbering: &self.numbering,
+            bibliography: &self.bibliography,
             missing_math: Default::default(),
             missing_images: Default::default(),
             anchors: &self.anchors,
@@ -1111,6 +1170,10 @@ impl Editor {
             });
             // After `](#`, the headings a link can go to.
             reference
+                .or_else(|| {
+                    let r = edit::citation_prefix(text, &self.doc, sel.head)?;
+                    Some((r.clone(), rinee_core::cite::suggestions(&self.doc, &text[r])))
+                })
                 .or_else(|| {
                     let r = edit::anchor_prefix(text, &self.doc, sel.head)?;
                     let items = outline::anchor_suggestions(&self.doc, &text[r.clone()]);
@@ -1605,12 +1668,21 @@ struct Lookup<'a> {
     math: &'a HashMap<(String, bool), Res>,
     images: &'a HashMap<String, Res>,
     numbering: &'a refs::Numbering,
+    bibliography: &'a rinee_core::cite::Bibliography,
     missing_math: RefCell<Vec<(String, bool)>>,
     missing_images: RefCell<Vec<String>>,
     anchors: &'a std::collections::HashSet<String>,
 }
 
 impl Resources for Lookup<'_> {
+    fn citation(&self, start: usize) -> Option<String> {
+        self.bibliography.citations.get(&start).cloned()
+    }
+
+    fn entries(&self) -> &[rinee_core::cite::Entry] {
+        &self.bibliography.entries
+    }
+
     fn number(&self, start: usize) -> Option<String> {
         self.numbering.blocks.get(&start).cloned()
     }

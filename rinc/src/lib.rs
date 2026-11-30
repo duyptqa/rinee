@@ -24,6 +24,8 @@
 //! | Footnotes | `[^id]: text`, further lines indented 4 spaces |
 //! | Rules | `---` |
 //! | Page breaks | `\newpage` on a line of its own |
+//! | Sources | `@source(id, key=value, …)` at the document's start, after the front matter: a work to cite; it may run over several lines, none blank |
+//! | Reference list | `@references()` on a line of its own: where the cited sources are listed |
 //!
 //! A block starts at the margin: a line starting with a space continues a
 //! paragraph, or belongs to the list item, definition or footnote it is
@@ -35,6 +37,13 @@
 //! kind, a table row of another width and a malformed `{#label}` are
 //! errors. The parser still reads such a block as best it can, and reports
 //! what is wrong in [`ast::Document::diagnostics`].
+//!
+//! A source's fields are `key=value`, separated by `,`. A value is a name
+//! (`type=book`), a string taken as written (`publisher="AMS"`; `\"` and
+//! `\\` write a quote and a backslash), a number (`year=1984`), a list
+//! (`authors=[…]`), a call (`@person(given="Ada", family="Lovelace")`,
+//! `@org("AMS")`), or `@format(…)`, Rin text with its markup:
+//! `title=@format(On *E. coli*)`.
 //!
 //! # Inlines
 //!
@@ -48,16 +57,23 @@
 //! | Color | `{red}text{/}` (a CSS color name) or `{#e03e3e}…{/}` (`#rrggbb`, or `#rrggbbaa`); `{bg:yellow}…{/}` for a background |
 //! | Links | `[text](url)` or `[text](url "title")`; `<https://…>` or `<name@domain>` for an address as its own text |
 //! | Images | `![alt](url "title"){width=60% #fig-label}`, the title and braces optional |
-//! | References | `@label` to a label |
+//! | References | `@ref(label)` to a label |
+//! | Citations | `@cite(source)`; several separated by `;`, each with what it adds after a `,`: `@cite(a, page="12"; b)` |
 //! | Footnote references | `[^id]` |
 //! | Line breaks | `\` ending a line |
 //! | Escapes | `\` before any ASCII punctuation |
+//!
+//! `@name(…)` calls a command where a word starts; text holds `@ref` and
+//! `@cite`. Any other `@name` is an error (`\@` writes an at sign), while
+//! an `@` inside a word (`me@example.org`) or before anything but a letter
+//! is text.
 //!
 //! Style markers open before text and close after it: `2 * 3` is text. Code
 //! and math end on the line they start, and what they hold is taken as
 //! written. Nothing becomes markup unless written as markup: `_`, bare URLs
 //! and braces that hold no color (`{hello}`) are text.
 
+mod args;
 pub mod ast;
 mod block;
 pub mod color;

@@ -3,6 +3,7 @@
 
 pub mod ast;
 pub mod buffer;
+pub mod cite;
 pub mod color;
 pub mod diagnostics;
 pub mod edit;
@@ -19,6 +20,7 @@ pub mod quick_open;
 pub mod quotes;
 pub mod refs;
 pub mod rin;
+pub mod sources;
 pub mod starters;
 pub mod templates;
 

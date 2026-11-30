@@ -1,5 +1,6 @@
-//! Inline parsing: emphasis, code, math, color, links, images, references,
-//! footnote references, escapes and line breaks.
+//! Inline parsing: emphasis, code, math, color, links, images, commands
+//! (`@ref(label)`, `@cite(source)`), footnote references, escapes and line
+//! breaks.
 //!
 //! Every inline has exactly one way to be written, and nothing becomes markup
 //! by guesswork: what isn't written as markup is text.
@@ -9,16 +10,21 @@
 //! are joined with `\n` into one string to parse, and the spans found are
 //! mapped back onto the source at the end.
 
-use crate::ast::{Inline, InlineKind, Span, plain_text};
+use crate::Diagnostic;
+use crate::ast::{Arg, Cited, Inline, InlineKind, Span, Value, ValueKind, plain_text};
 use crate::color::Color;
 
-/// The inlines made of `segments` of `src`.
-pub fn parse(src: &str, segments: &[Span]) -> Vec<Inline> {
+/// The commands text may hold, as they are written.
+const COMMANDS: &str = "`@ref(label)` and `@cite(source)`";
+
+/// The inlines made of `segments` of `src`, and what is wrong in them.
+pub fn parse(src: &str, segments: &[Span]) -> (Vec<Inline>, Vec<Diagnostic>) {
     let text = segments.iter().map(|s| &src[s.clone()]).collect::<Vec<_>>().join("\n");
-    let mut inlines = Parser { v: &text, toks: Vec::new() }.run();
+    let (mut inlines, mut diagnostics) = Parser { v: &text, toks: Vec::new(), diagnostics: Vec::new() }.run();
     let map = Mapper::new(segments);
     inlines.iter_mut().for_each(|i| map.inline(i));
-    inlines
+    diagnostics.iter_mut().for_each(|d| d.span = map.span(&d.span));
+    (inlines, diagnostics)
 }
 
 /// Whether `c` may be part of a label, after `{#`, `@` or `[^`.
@@ -81,14 +87,14 @@ pub fn attrs(v: &str, i: usize) -> Option<Attrs> {
 }
 
 /// Maps offsets in the joined string back to source offsets.
-struct Mapper {
+pub(crate) struct Mapper {
     /// Per segment: where it starts in the joined string, where in the
     /// source, and its length.
     segs: Vec<(usize, usize, usize)>,
 }
 
 impl Mapper {
-    fn new(segments: &[Span]) -> Self {
+    pub(crate) fn new(segments: &[Span]) -> Self {
         let mut at = 0;
         let segs = segments
             .iter()
@@ -108,7 +114,7 @@ impl Mapper {
 
     /// An end falling on a joining newline maps to the end of the line before
     /// it, and one just past it to just past the line's newline.
-    fn end(&self, v: usize) -> usize {
+    pub(crate) fn end(&self, v: usize) -> usize {
         let i = self.segs.partition_point(|&(vs, _, _)| vs < v).saturating_sub(1);
         match self.segs.get(i) {
             Some(&(vs, ss, len)) if v > vs => ss + (v - vs).min(len + 1),
@@ -116,14 +122,35 @@ impl Mapper {
         }
     }
 
-    fn span(&self, s: &Span) -> Span {
+    pub(crate) fn span(&self, s: &Span) -> Span {
         self.start(s.start)..self.end(s.end)
+    }
+
+    pub(crate) fn arg(&self, a: &mut Arg) {
+        a.span = self.span(&a.span);
+        self.value(&mut a.value);
+    }
+
+    fn value(&self, v: &mut Value) {
+        v.span = self.span(&v.span);
+        match &mut v.kind {
+            ValueKind::List(items) => items.iter_mut().for_each(|v| self.value(v)),
+            ValueKind::Call { args, .. } => args.iter_mut().for_each(|a| self.arg(a)),
+            ValueKind::Format(inlines) => inlines.iter_mut().for_each(|i| self.inline(i)),
+            ValueKind::Name(_) | ValueKind::Str(_) | ValueKind::Number(_) => {}
+        }
     }
 
     fn inline(&self, i: &mut Inline) {
         i.span = self.span(&i.span);
         match &mut i.kind {
             InlineKind::Code { content, .. } | InlineKind::Math { content, .. } => *content = self.span(content),
+            InlineKind::Cite(cited) => {
+                for c in cited {
+                    (c.span, c.source_span) = (self.span(&c.span), self.span(&c.source_span));
+                    c.args.iter_mut().for_each(|a| self.arg(a));
+                }
+            }
             _ => i.children_mut().iter_mut().for_each(|c| self.inline(c)),
         }
     }
@@ -154,13 +181,15 @@ enum Tok {
 struct Parser<'a> {
     v: &'a str,
     toks: Vec<Tok>,
+    /// What is wrong, at places in `v`.
+    diagnostics: Vec<Diagnostic>,
 }
 
 /// Bytes that may start something other than text.
 const SPECIAL: &[u8] = b"\\\n`$*~=^{![]@<";
 
 impl Parser<'_> {
-    fn run(mut self) -> Vec<Inline> {
+    fn run(mut self) -> (Vec<Inline>, Vec<Diagnostic>) {
         let b = self.v.as_bytes();
         let mut i = 0;
         while i < b.len() {
@@ -180,7 +209,7 @@ impl Parser<'_> {
                 }
                 b'[' => self.open_bracket(i),
                 b']' => self.close_bracket(i),
-                b'@' => self.reference(i),
+                b'@' => self.command(i),
                 b'<' => self.autolink(i),
                 _ => {
                     let end = b[i + 1..].iter().position(|c| SPECIAL.contains(c)).map_or(b.len(), |p| i + 1 + p);
@@ -191,7 +220,7 @@ impl Parser<'_> {
         }
         let mut toks = self.toks;
         emphasis(&mut toks, 0, self.v);
-        to_inlines(toks, self.v)
+        (to_inlines(toks, self.v), self.diagnostics)
     }
 
     /// Whether a link's text is open here: links hold no links.
@@ -377,20 +406,112 @@ impl Parser<'_> {
         end
     }
 
-    /// `@label`, not inside a word; a label ends with a letter or digit.
-    fn reference(&mut self, i: usize) -> usize {
+    /// `@name(…)`, a command, where a word starts: `me@example.org` is
+    /// text, and so is an `@` before anything but a letter.
+    fn command(&mut self, i: usize) -> usize {
         let b = self.v.as_bytes();
         let starts_word = self.v[..i].chars().next_back().is_none_or(|c| !c.is_alphanumeric() && c != '_');
-        if starts_word && b.get(i + 1).is_some_and(u8::is_ascii_alphanumeric) {
-            let mut len = b[i + 1..].iter().take_while(|&&c| is_label_byte(c)).count();
-            while !b[i + len].is_ascii_alphanumeric() {
-                len -= 1;
-            }
-            self.node(InlineKind::Ref(self.v[i + 1..i + 1 + len].to_owned()), i..i + 1 + len);
-            return i + 1 + len;
+        if !starts_word || !b.get(i + 1).is_some_and(u8::is_ascii_alphabetic) {
+            self.text(i..i + 1);
+            return i + 1;
         }
-        self.text(i..i + 1);
-        i + 1
+        let open = i + 1 + b[i + 1..].iter().take_while(|c| c.is_ascii_alphanumeric()).count();
+        let name = &self.v[i + 1..open];
+        let error = match (name, b.get(open)) {
+            ("ref", Some(b'(')) => return self.reference(i, open),
+            ("cite", Some(b'(')) => return self.citation(i, open),
+            ("cite", _) => Diagnostic::error(i..open, "`@cite` is written `@cite(source)`"),
+            ("ref", _) => Diagnostic::error(i..open, "`@ref` is written `@ref(label)`"),
+            ("source", _) => Diagnostic::error(i..open, "`@source(…)` is a block of its own")
+                .help("start a line with it, at the document's start"),
+            ("references", _) => Diagnostic::error(i..open, "`@references()` is a block of its own")
+                .help("write `@references()` on a line of its own, where the list goes"),
+            (_, Some(b'(')) => Diagnostic::error(i..open, format!("there is no command `@{name}`"))
+                .help(format!("text holds {COMMANDS}; write `\\@` for an at sign")),
+            _ => {
+                // All of what reads as a label, for the help.
+                let mut len = b[i + 1..].iter().take_while(|&&c| is_label_byte(c)).count();
+                while !b[i + len].is_ascii_alphanumeric() {
+                    len -= 1;
+                }
+                let label = &self.v[i + 1..i + 1 + len];
+                self.diagnostics.push(
+                    Diagnostic::error(i..i + 1 + len, format!("`@{label}` isn't a command"))
+                        .help(format!("refer to a label with `@ref({label})`; write `\\@` for an at sign")),
+                );
+                self.text(i..i + 1 + len);
+                return i + 1 + len;
+            }
+        };
+        self.diagnostics.push(error);
+        self.text(i..open);
+        open
+    }
+
+    /// `@cite(…)`, from `i`, its `(` at `open`: sources separated by `;`,
+    /// each with its `key=value`s after a `,`.
+    fn citation(&mut self, i: usize, open: usize) -> usize {
+        let parsed = crate::args::parse(self.v, open, true);
+        self.diagnostics.extend(parsed.diagnostics);
+        let Some(end) = parsed.end else {
+            self.diagnostics.push(Diagnostic::error(i..open + 1, "`@cite(` isn't closed").help("end it with `)`"));
+            self.text(i..open + 1);
+            return open + 1;
+        };
+        let mut cited = Vec::new();
+        for group in parsed.groups {
+            let span = group.first().map_or(open, |a| a.span.start)..group.last().map_or(open, |a| a.span.end);
+            let mut args = group.into_iter();
+            let (source, source_span) = match args.next() {
+                Some(Arg { key: None, value: Value { kind: ValueKind::Name(id), span }, .. }) => (id, span),
+                first => {
+                    let at = first.map_or(i..end, |a| a.span);
+                    let d = Diagnostic::error(at, "a citation names a source first: `@cite(source, …)`");
+                    self.diagnostics.push(d);
+                    continue;
+                }
+            };
+            let mut keyed: Vec<Arg> = Vec::new();
+            for arg in args {
+                match &arg.key {
+                    None => self.diagnostics.push(Diagnostic::error(arg.span.clone(), "write `key=value`")),
+                    Some(k) if keyed.iter().any(|a| a.key.as_ref() == Some(k)) => {
+                        self.diagnostics.push(Diagnostic::error(arg.span.clone(), format!("`{k}` is set twice")));
+                    }
+                    Some(_) => keyed.push(arg),
+                }
+            }
+            cited.push(Cited { source, source_span, args: keyed, span });
+        }
+        if cited.is_empty() {
+            if !self.diagnostics.iter().any(|d| d.span.start >= i && d.span.end <= end) {
+                self.diagnostics.push(Diagnostic::error(i..end, "a citation names a source: `@cite(source)`"));
+            }
+            self.text(i..end);
+        } else {
+            self.node(InlineKind::Cite(cited), i..end);
+        }
+        end
+    }
+
+    /// `@ref(label)`, from `i`, its `(` at `open`: a cross-reference.
+    fn reference(&mut self, i: usize, open: usize) -> usize {
+        let rest = &self.v[open + 1..];
+        let Some(close) = rest.find([')', '\n']).filter(|&c| rest.as_bytes()[c] == b')') else {
+            self.diagnostics.push(Diagnostic::error(i..open + 1, "`@ref(` isn't closed").help("write `@ref(label)`"));
+            self.text(i..open + 1);
+            return open + 1;
+        };
+        let (label, end) = (&rest[..close], open + close + 2);
+        if label.is_empty() || !label.bytes().all(is_label_byte) {
+            let d = Diagnostic::error(i..end, format!("`{label}` isn't a label"))
+                .help("a label is letters, digits, `-`, `_`, `:` and `.`");
+            self.diagnostics.push(d);
+            self.text(i..end);
+        } else {
+            self.node(InlineKind::Ref(label.to_owned()), i..end);
+        }
+        end
     }
 
     /// `<https://…>` (any scheme) or `<name@domain>`: a link to what it
@@ -561,7 +682,13 @@ mod tests {
     use InlineKind::*;
 
     fn parse_one(s: &str) -> Vec<Inline> {
-        parse(s, std::slice::from_ref(&(0..s.len())))
+        parse(s, std::slice::from_ref(&(0..s.len()))).0
+    }
+
+    /// What is wrong in `s`: the source of each error, and its message.
+    fn errors(s: &str) -> Vec<(&str, String)> {
+        let (_, d) = parse(s, std::slice::from_ref(&(0..s.len())));
+        d.into_iter().map(|d| (&s[d.span.clone()], d.to_string())).collect()
     }
 
     /// A compact rendering: styles as their markers' names around their
@@ -594,6 +721,13 @@ mod tests {
                     }
                     Image { url, alt, attrs, id, .. } => format!("<img {url} {alt} {attrs:?} {id:?}>"),
                     Ref(l) => format!("<ref {l}>"),
+                    Cite(cited) => {
+                        let one = |c: &Cited| {
+                            let args = c.args.iter().map(|a| format!(" {}", a.key.as_deref().unwrap_or_default()));
+                            format!("{}{}", c.source, args.collect::<String>())
+                        };
+                        format!("<cite {}>", cited.iter().map(one).collect::<Vec<_>>().join("; "))
+                    }
                     FootnoteRef(id) => format!("<fn {id}>"),
                 }
             })
@@ -673,8 +807,66 @@ mod tests {
 
     #[test]
     fn references_and_footnotes() {
-        assert_eq!(p("See @fig-1. And @eq:a, a@b.c [^n1]"), "See <ref fig-1>. And <ref eq:a>, a@b.c <fn n1>");
+        assert_eq!(
+            p("See @ref(fig-1). And @ref(eq:a), a@b.c @ 5 \\@x [^n1]"),
+            "See <ref fig-1>. And <ref eq:a>, a@b.c @ 5 \\@x <fn n1>"
+        );
         assert_eq!(p("^[note] [^]"), "^[note] [^]");
+        assert!(errors("See @ref(fig-1), a@b.c, @ 5 and \\@x.").is_empty());
+    }
+
+    #[test]
+    fn citations_name_sources_and_what_they_add() {
+        assert_eq!(
+            p("As @cite(knuth84) and @cite(a, page=\"12\"; b;\nc, chapter=\"3\") show."),
+            "As <cite knuth84> and <cite a page; b; c chapter> show."
+        );
+        let s = "See @cite(a, page=\"2\"; b).";
+        let inlines = parse_one(s);
+        let Inline { kind: InlineKind::Cite(cited), span } = &inlines[1] else { panic!("{inlines:?}") };
+        let span = span.clone();
+        assert_eq!(&s[span], "@cite(a, page=\"2\"; b)");
+        let spans: Vec<(&str, &str)> = cited.iter().map(|c| (&s[c.span.clone()], &s[c.source_span.clone()])).collect();
+        assert_eq!(spans, [("a, page=\"2\"", "a"), ("b", "b")]);
+        assert!(errors(s).is_empty());
+    }
+
+    #[test]
+    fn a_citation_is_well_formed() {
+        assert_eq!(
+            errors("@cite @cite() @cite(page=\"1\"; b, \"x\", page=\"1\", page=\"2\") @cite(a"),
+            [
+                ("@cite", "`@cite` is written `@cite(source)`".into()),
+                ("@cite()", "a citation names a source: `@cite(source)`".into()),
+                ("page=\"1\"", "a citation names a source first: `@cite(source, …)`".into()),
+                ("\"x\"", "write `key=value`".into()),
+                ("page=\"2\"", "`page` is set twice".into()),
+                ("@cite(", "`@cite(` isn't closed; end it with `)`".into()),
+            ]
+        );
+        assert_eq!(p("@cite() and @cite(a"), "@cite() and @cite(a", "left as written");
+    }
+
+    #[test]
+    fn a_command_is_called_and_known() {
+        assert_eq!(p("@fig-1 and @ref(a b)"), "@fig-1 and @ref(a b)", "left as written");
+        assert_eq!(
+            errors("@fig-1. @ref @ref(a b) @nope(x) @ref(open"),
+            [
+                (
+                    "@fig-1",
+                    "`@fig-1` isn't a command; refer to a label with `@ref(fig-1)`; write `\\@` for an at sign".into()
+                ),
+                ("@ref", "`@ref` is written `@ref(label)`".into()),
+                ("@ref(a b)", "`a b` isn't a label; a label is letters, digits, `-`, `_`, `:` and `.`".into()),
+                (
+                    "@nope",
+                    "there is no command `@nope`; text holds `@ref(label)` and `@cite(source)`; write `\\@` for an at sign"
+                        .into(),
+                ),
+                ("@ref(", "`@ref(` isn't closed; write `@ref(label)`".into()),
+            ]
+        );
     }
 
     #[test]
@@ -697,7 +889,7 @@ mod tests {
     fn spans_map_across_segments() {
         // Two lines of a quote, `> ` left out of each.
         let src = "> one *two\n> three* four";
-        let inl = parse(src, &[2..10, 13..src.len()]);
+        let (inl, _) = parse(src, &[2..10, 13..src.len()]);
         let em = inl.iter().find(|i| matches!(i.kind, Emph(_))).unwrap();
         assert_eq!(&src[em.span.clone()], "*two\n> three*");
         assert_eq!(&src[em.children()[1].span.clone()], "\n");

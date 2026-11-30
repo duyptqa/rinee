@@ -73,7 +73,6 @@ const CHROME =
   (process.platform === "darwin"
     ? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
     : "google-chrome");
-const PORT = 9300 + Math.floor(Math.random() * 500);
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -82,7 +81,8 @@ const chrome = spawn(
   CHROME,
   [
     "--headless=new",
-    `--remote-debugging-port=${PORT}`,
+    // A free port, which Chrome writes to DevToolsActivePort in the profile.
+    "--remote-debugging-port=0",
     `--user-data-dir=${profile}`,
     "--no-first-run",
     "--window-size=1100,900",
@@ -93,17 +93,22 @@ const chrome = spawn(
   { stdio: "ignore" },
 );
 
+// A cold CI runner can take a while to start Chrome.
+let chromeExit = null;
+chrome.on("exit", (code, signal) => (chromeExit = signal ?? code));
 async function connect() {
-  for (let i = 0; i < 100; i++) {
+  const portFile = join(profile, "DevToolsActivePort");
+  for (let i = 0; i < 600 && chromeExit === null; i++) {
     try {
-      const res = await fetch(`http://127.0.0.1:${PORT}/json/list`);
+      const port = readFileSync(portFile, "utf8").split("\n")[0];
+      const res = await fetch(`http://127.0.0.1:${port}/json/list`);
       const pages = await res.json();
       const page = pages.find((p) => p.type === "page");
       if (page) return page.webSocketDebuggerUrl;
     } catch {}
     await sleep(100);
   }
-  throw new Error("Chrome did not start");
+  throw new Error(chromeExit === null ? "Chrome did not start within 60s" : `Chrome exited (${chromeExit})`);
 }
 
 const ws = new WebSocket(await connect());
@@ -464,15 +469,19 @@ try {
     await key("Backspace");
     await expectEq("document.querySelectorAll('.link.missing').length", 0);
   }, "See [the plan](#plan).\n\n# Plan‸");
-  await test("a reference reads as its target away from the caret", "---\nnumbering: true\n---\n# A {#sec-a}\n\nSee @sec-a and @nope.|", async () => {
+  await test("a reference reads as its target away from the caret", "---\nnumbering: true\n---\n# A {#sec-a}\n\nSee @ref(sec-a) and @ref(nope).|", async () => {
     await expectEq("getComputedStyle(document.querySelector('.ref[data-ref]'), '::before').content", '"Section 1"');
     await expectEq("document.querySelector('.ref[data-ref] .mk').getClientRects().length", 0);
-    await expectEq("document.querySelector('.ref.missing').textContent", "@nope");
-  }, "---\nnumbering: true\n---\n# A {#sec-a}\n\nSee @sec-a and @nope.|");
-  await test("a reference shows its label at the caret", "# A {#sec-a}\n\nSee @sec-a|.", async () => {
+    await expectEq("document.querySelector('.ref.missing').textContent", "@ref(nope)");
+  }, "---\nnumbering: true\n---\n# A {#sec-a}\n\nSee @ref(sec-a) and @ref(nope).|");
+  await test("a citation reads as its number, and @references() lists what is cited", "@source(k, type=book, title=\"T\")\n\nSee @cite(k).\n\n@references()\n\nend|", async () => {
+    await expectEq("getComputedStyle(document.querySelector('.cite[data-ref]'), '::before').content", '"[1]"');
+    await expectEq("document.querySelector('.biblio .entry')?.textContent", "[1] T.");
+  }, "@source(k, type=book, title=\"T\")\n\nSee @cite(k).\n\n@references()\n\nend|");
+  await test("a reference shows its label at the caret", "# A {#sec-a}\n\nSee @ref(sec-a|).", async () => {
     await expectEq("getComputedStyle(document.querySelector('.ref[data-ref]'), '::before').content", "none");
     await expectEq("document.querySelector('.ref[data-ref] .mk').getClientRects().length", 1);
-  }, "# A {#sec-a}\n\nSee @sec-a|.");
+  }, "# A {#sec-a}\n\nSee @ref(sec-a|).");
 
   await test("blocks are numbered like the PDF", "---\nnumbering: true\n---\n# A\n\n## B\n\n| a |\n|---|\n| 1 |\n: Speed\n\n$$\nx\n$$ {#e}\n\nend‸", async () => {
     const before = (sel) => `getComputedStyle(document.querySelector(${JSON.stringify(sel)}), '::before').content`;
@@ -482,8 +491,8 @@ try {
   }, "---\nnumbering: true\n---\n# A\n\n## B\n\n| a |\n|---|\n| 1 |\n: Speed\n\n$$\nx\n$$ {#e}\n\nend‸");
 
   const refDoc = "---\nnumbering: true\n---\n# Intro {#sec-intro}\n\n| a |\n|---|\n| 1 |\n: Speed {#tbl-speed}\n\n$$\nx\n$$ {#eq-t}\n\nSee ";
-  await test("typing @ suggests labels, Enter takes one", refDoc + "‸", async () => {
-    await type("@t");
+  await test("typing @ref( suggests labels, Enter takes one", refDoc + "‸", async () => {
+    await type("@ref(t");
     await sleep(80);
     // Just below the caret, even though the table above was re-laid out.
     const gap = await evaluate("document.querySelector('.completion').getBoundingClientRect().top - getSelection().getRangeAt(0).getBoundingClientRect().bottom");
@@ -495,9 +504,19 @@ try {
     await key("Enter");
     await sleep(30);
     await expectEq("document.querySelectorAll('.completion').length", 0);
-  }, refDoc + "@tbl-speed‸");
+  }, refDoc + "@ref(tbl-speed‸)");
+  const citeDoc = "@source(knuth, type=book, title=\"The TeXbook\")\n@source(lamport, type=book, title=\"LaTeX\")\n\nSee ";
+  await test("typing @cite( suggests sources, Enter takes one", citeDoc + "‸", async () => {
+    await type("@cite(k");
+    await sleep(80);
+    await expectEq(
+      "[...document.querySelectorAll('.completion li')].map(li => [...li.children].map(c => c.textContent).join(' ')).join(' / ')",
+      "knuth The TeXbook",
+    );
+    await key("Enter");
+  }, citeDoc + "@cite(knuth‸)");
   await test("arrows pick a suggestion, Escape closes", refDoc + "‸", async () => {
-    await type("@");
+    await type("@ref(");
     await key("ArrowDown");
     await sleep(50);
     // The editor points a screen reader at the picked suggestion, and stops
@@ -509,7 +528,7 @@ try {
     await expectEq(pointed, ",");
     await type("e");
     await key("Tab");
-  }, refDoc + "@eq-t‸");
+  }, refDoc + "@ref(eq-t‸)");
 
   const linkDoc = "# Intro {#sec-intro}\n\n## Next steps\n\n## Costs\n\nSee ";
   await test("typing a #link suggests headings, Enter takes one", linkDoc + "‸", async () => {
@@ -740,13 +759,13 @@ try {
     await expectEq("document.querySelector('.find-count').textContent", "1 of 2");
     await key("f", { cmd: true, alt: true });
     await waitFor("document.activeElement?.placeholder === 'Replace'");
-    await type("@fig-$1");
+    await type("@ref(fig-$1)");
     await key("Enter");
     await key("Enter", { cmd: true });
-    await expectEq("wasmBindings.rinee_text()", "See @fig-3 and @fig-12.");
+    await expectEq("wasmBindings.rinee_text()", "See @ref(fig-3) and @ref(fig-12).");
     await evaluate(regex);
     await key("Escape");
-  }, "See @fig-3 and @fig-12|.");
+  }, "See @ref(fig-3) and @ref(fig-12)|.");
   await test("a bad pattern says why", "a(b|", async () => {
     await find("(");
     await evaluate(regex);
@@ -1824,6 +1843,70 @@ try {
     console.log(ok ? "  ok  a sidebar's edge drags to another width, remembered, or hides it" : `FAIL  sidebar width (${[w0, dragged, saved, arrowed, reset, narrowest, dimmed, hidden, reopened]})`);
   }
   {
+    // View › Sources lists the declared sources; the search narrows them,
+    // and one clicked opens to be edited, its Show selecting its declaration.
+    await reloadApp();
+    await load("@source(knuth, type=book, title=\"The TeXbook\", year=1984)\n@source(lamport, type=book, title=\"LaTeX\")\n\nSee @cite(knuth).\n\n@references()", 0);
+    await evaluate(`__listeners["menu"][0]({ payload: "toggle_sources" })`);
+    await sleep(100);
+    const items = () => evaluate("[...document.querySelectorAll('.source-item')].map(i => i.textContent).join(' / ')");
+    const listed = await items();
+    const remembered = await evaluate("localStorage.getItem('rinee.sources')");
+    await evaluate(`(i => { i.value = "lat"; i.dispatchEvent(new Event("input", { bubbles: true })); })(document.querySelector(".sources-search"))`);
+    await sleep(50);
+    const searched = await items();
+    await evaluate("document.querySelector('.source-item').click()");
+    await sleep(50);
+    const opened = await evaluate("document.querySelector('.source-text')?.value");
+    await evaluate("document.querySelector('.source-goto').click()");
+    await sleep(50);
+    const sel = await evaluate("Array.from(wasmBindings.rinee_selection()).join()");
+    await evaluate(`__listeners["menu"][0]({ payload: "toggle_sources" })`);
+    const ok = listed === "knuthThe TeXbook, 1984. / lamportnot citedLaTeX." && remembered === "1"
+      && searched === "lamportnot citedLaTeX." && opened === "@source(lamport, type=book, title=\"LaTeX\")" && sel === "58,100";
+    results.push(ok);
+    console.log(ok ? "  ok  the Sources panel lists, searches and goes to sources" : `FAIL  sources panel (${JSON.stringify([listed, remembered, searched, opened, sel])})`);
+  }
+  {
+    // The Sources panel edits, adds and removes declarations, each one
+    // undoable edit that keeps the caret where it was.
+    await reloadApp();
+    const doc = "@source(a, type=book, title=\"A\")\n\nSee @cite(a) and more.";
+    await load(doc);
+    await evaluate(`__listeners["menu"][0]({ payload: "toggle_sources" })`);
+    await sleep(100);
+    const text = () => evaluate("wasmBindings.rinee_text()");
+    const write = (t) => evaluate(`(a => { a.value = ${JSON.stringify(t)}; a.dispatchEvent(new Event("input", { bubbles: true })); })(document.querySelector(".source-text"))`);
+    const click = async (sel, i = 0) => { await evaluate(`document.querySelectorAll(${JSON.stringify(sel)})[${i}].click()`); await sleep(50); };
+    await click(".source-item");
+    await write("@source(a, type=book, title=\"Alpha\")");
+    await click(".source-save");
+    const edited = await text();
+    const caret = await evaluate("Array.from(wasmBindings.rinee_selection()).join()");
+    await click(".sources-add");
+    const template = await evaluate("(a => [a.value, a.selectionStart, a.selectionEnd].join())(document.querySelector('.source-text'))");
+    await write("@source(b, type=novel, title=\"B\")");
+    await key("Enter", { cmd: true });
+    await sleep(50);
+    const added = await text();
+    const errors = await evaluate("[...document.querySelectorAll('.source-errors li')].map(li => li.textContent).join()");
+    await click(".source-item", 1);
+    await click(".source-remove");
+    const removed = await text();
+    await evaluate(`__listeners["menu"][0]({ payload: "undo" })`);
+    await sleep(50);
+    const undone = await text();
+    await evaluate(`__listeners["menu"][0]({ payload: "toggle_sources" })`);
+    const alpha = "@source(a, type=book, title=\"Alpha\")";
+    const b = "@source(b, type=novel, title=\"B\")";
+    const ok = edited === `${alpha}\n\nSee @cite(a) and more.` && caret === `${doc.length + 4},${doc.length + 4}`
+      && template === "@source(id, type=book, title=\"\"),8,10"
+      && added === `${alpha}\n${b}\n\nSee @cite(a) and more.` && errors === "`novel` isn't a type of work"
+      && removed === edited && undone === added;
+    results.push(ok);
+    console.log(ok ? "  ok  the Sources panel edits, adds and removes sources" : `FAIL  sources editing (${JSON.stringify([edited, caret, template, added, errors, removed, undone])})`);
+  }
+  {
     // In a narrow window the sidebars give way, the document keeping room.
     await reloadApp();
     await evaluate(`__listeners["menu"][0]({ payload: "toggle_files" }); __listeners["menu"][0]({ payload: "toggle_outline" })`);
@@ -2039,7 +2122,7 @@ try {
   }
 
   if (process.env.SCREENSHOT) {
-    const sample = `---\ntitle: Benchmark\n---\n# Summary\n\nOur add-in was {green}**fastest**{/} on 4 of 5 tasks (see @tbl-speed), with ==no corruption==.\n\n::: tip Recommendation\nShip it to the pilot group.\n:::\n\n| Tool | Word | Excel |\n|---|--:|--:|\n| Ours | {bg:#d4f7d4}1.2s{/} | 0.9s |\n| Other | 2.8s | 1.4s |\n: Task time {#tbl-speed}\n\nInline $x^2$ and code \`fn()\`, a [link](https://x.y).\n\n- [x] Word\n- [ ] Excel\n\n1. one\n2. two\n\n> A quote.\n\n\`\`\`rust\nfn main() {}\n\`\`\`\n\n---\n\nEnd.`;
+    const sample = `---\ntitle: Benchmark\n---\n# Summary\n\nOur add-in was {green}**fastest**{/} on 4 of 5 tasks (see @ref(tbl-speed)), with ==no corruption==.\n\n::: tip Recommendation\nShip it to the pilot group.\n:::\n\n| Tool | Word | Excel |\n|---|--:|--:|\n| Ours | {bg:#d4f7d4}1.2s{/} | 0.9s |\n| Other | 2.8s | 1.4s |\n: Task time {#tbl-speed}\n\nInline $x^2$ and code \`fn()\`, a [link](https://x.y).\n\n- [x] Word\n- [ ] Excel\n\n1. one\n2. two\n\n> A quote.\n\n\`\`\`rust\nfn main() {}\n\`\`\`\n\n---\n\nEnd.`;
     await load(sample, sample.indexOf("fastest") + 2);
     await sleep(200);
     const shot = await send("Page.captureScreenshot", { format: "png" });

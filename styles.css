@@ -284,6 +284,124 @@ body {
   color: var(--muted);
 }
 
+/* ---- the Sources panel, at the right ---- */
+
+.sources {
+  width: 280px;
+  flex-shrink: 0;
+  max-width: calc(50vw - 140px);
+  overflow-y: auto;
+  padding: 16px 8px;
+  border-left: 1px solid var(--faint);
+  background: color-mix(in srgb, var(--code-bg) 45%, var(--bg));
+  font-family: var(--font-ui);
+  font-size: 13px;
+}
+.sources-search {
+  width: 100%;
+  box-sizing: border-box;
+  margin-bottom: 8px;
+  padding: 5px 8px;
+  border: 1px solid var(--faint);
+  border-radius: 5px;
+  background: var(--bg);
+  color: var(--fg);
+  font: inherit;
+}
+.source-item {
+  display: block;
+  width: 100%;
+  padding: 6px 10px;
+  border: 0;
+  border-radius: 5px;
+  background: none;
+  color: var(--fg);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.source-item:hover {
+  background: var(--code-bg);
+}
+.source-id {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--accent);
+}
+.source-uncited {
+  margin-left: 6px;
+  color: var(--muted);
+  font-size: 11px;
+}
+.source-entry {
+  display: block;
+  margin-top: 2px;
+  color: var(--muted);
+  line-height: 1.35;
+}
+.sources-add {
+  display: block;
+  width: 100%;
+  margin-bottom: 6px;
+  padding: 4px 10px;
+  border: 0;
+  border-radius: 5px;
+  background: none;
+  color: var(--muted);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.sources-add:hover {
+  background: var(--code-bg);
+  color: var(--fg);
+}
+.source-errors {
+  margin: 0 0 4px;
+  padding: 0 10px 0 24px;
+  color: #d1242f;
+  font-size: 12px;
+}
+.source-form {
+  margin: 4px 0 8px;
+}
+.source-text {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 6px 8px;
+  border: 1px solid var(--accent);
+  border-radius: 5px;
+  background: var(--bg);
+  color: var(--fg);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.4;
+  resize: vertical;
+}
+.source-actions {
+  display: flex;
+  gap: 6px;
+  margin-top: 4px;
+}
+.source-actions button {
+  padding: 3px 10px;
+  border: 1px solid var(--faint);
+  border-radius: 5px;
+  background: var(--bg);
+  color: var(--fg);
+  font: inherit;
+  cursor: pointer;
+}
+.source-actions .source-save {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--bg);
+}
+.source-actions .source-remove {
+  margin-left: auto;
+  color: #d1242f;
+}
+
 /* ---- the editing surface ---- */
 
 .editor {
@@ -403,16 +521,19 @@ code.i {
 .i.color {
   border-radius: 2px;
 }
-.ref {
+.ref,
+.cite {
   color: var(--accent);
 }
 /* Away from the caret a reference reads as what it points to. */
 .i.ref[data-ref]:not(.on)::before,
+.i.cite[data-ref]:not(.on)::before,
 .i.fnref[data-ref]:not(.on)::before,
 .i.fnlabel[data-ref]:not(.on)::before {
   content: attr(data-ref);
 }
 .i.ref.missing,
+.i.cite.missing,
 .i.fnref.missing,
 .i.link.missing {
   color: #d1242f;
@@ -689,7 +810,22 @@ code.i {
   font: 0.72em var(--font-ui);
   pointer-events: none;
 }
-.b.frontmatter {
+/* The list of cited sources, each entry under its label. */
+.w.biblio {
+  display: block;
+}
+.w.biblio .entry {
+  display: block;
+  padding-left: 2.6em;
+  text-indent: -2.6em;
+}
+.w.biblio .label {
+  display: inline-block;
+  min-width: 2.2em;
+  text-indent: 0;
+}
+.b.frontmatter,
+.b.source {
   font-family: var(--font-mono);
   font-size: 0.78em;
   line-height: 1.5;
