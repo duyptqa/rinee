@@ -1,23 +1,42 @@
-//! What a Word file takes from beside the document: its PNG, JPEG and GIF
-//! images. Formulas stay as their source.
+//! What Word and PDF files take from beside the document: its images (PNG,
+//! JPEG and GIF for Word; PNG and JPEG for PDF), and for PDF the font its
+//! front matter names. Formulas stay as their source.
 
 use std::path::Path;
 
 use rinee_core::docx::{DocxImage, DocxResources};
+use rinee_core::pdf::{Family, PdfResources};
 
 /// The images of a document in `root`.
 pub struct Images<'a> {
     pub root: &'a Path,
 }
 
-impl DocxResources for Images<'_> {
-    fn image(&self, url: &str) -> Option<DocxImage> {
+impl Images<'_> {
+    /// The file a local image URL names; web images are not fetched.
+    fn read(&self, url: &str) -> Option<Vec<u8>> {
         if url.contains("://") {
             return None;
         }
-        let bytes = std::fs::read(self.root.join(rinee_core::rin::local_path(url))).ok()?;
+        std::fs::read(self.root.join(rinee_core::rin::local_path(url))).ok()
+    }
+}
+
+impl DocxResources for Images<'_> {
+    fn image(&self, url: &str) -> Option<DocxImage> {
+        let bytes = self.read(url)?;
         let (format, width, height) = format_and_size(&bytes)?;
         Some(DocxImage { bytes, format, width, height })
+    }
+}
+
+impl PdfResources for Images<'_> {
+    fn image(&self, url: &str) -> Option<Vec<u8>> {
+        self.read(url)
+    }
+
+    fn font(&self, family: &str) -> Option<Family> {
+        crate::fonts::find(self.root, family)
     }
 }
 
