@@ -34,16 +34,18 @@
 //!
 //! A block that is opened must be closed, and a line that starts like one
 //! must be one: an unclosed code block, `:::` or `$$`, a `:::` of no known
-//! kind, a table row of another width and a malformed `{#label}` are
-//! errors. The parser still reads such a block as best it can, and reports
-//! what is wrong in [`ast::Document::diagnostics`].
+//! kind, a table row of another width, a malformed `{#label}` and blocks
+//! nested more than [`MAX_NESTING`] deep are errors. The parser still
+//! reads such a block as best it can, and reports what is wrong in
+//! [`ast::Document::diagnostics`].
 //!
 //! A source's fields are `key=value`, separated by `,`. A value is a name
 //! (`type=book`), a string taken as written (`publisher="AMS"`; `\"` and
 //! `\\` write a quote and a backslash), a number (`year=1984`), a list
 //! (`authors=[…]`), a call (`@person(given="Ada", family="Lovelace")`,
 //! `@org("AMS")`), or `@format(…)`, Rin text with its markup:
-//! `title=@format(On *E. coli*)`.
+//! `title=@format(On *E. coli*)`. Lists and calls nest at most
+//! [`MAX_NESTING`] deep.
 //!
 //! # Inlines
 //!
@@ -72,6 +74,8 @@
 //! and math end on the line they start, and what they hold is taken as
 //! written. Nothing becomes markup unless written as markup: `_`, bare URLs
 //! and braces that hold no color (`{hello}`) are text.
+//! Styles, colors and links nest at most [`MAX_NESTING`] deep; one nested
+//! deeper is an error, read as text.
 
 mod args;
 pub mod ast;
@@ -84,5 +88,11 @@ mod labels;
 pub mod math;
 
 pub use block::parse;
+
+/// How deep Rin nests: blocks in blocks, styles in styles, a source's
+/// lists and calls in each other, and a formula's groups, brackets,
+/// arguments and postfix operators. Each nests at most this deep; deeper
+/// is an error, and what is too deep is read as text.
+pub const MAX_NESTING: usize = 32;
 pub use color::Color;
 pub use diagnostic::{Diagnostic, Severity};
