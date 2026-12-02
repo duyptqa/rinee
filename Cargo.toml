@@ -1,6 +1,6 @@
 [package]
 name = "rinee-ui"
-version = "0.1.0"
+version = "0.1.2"
 edition = "2024"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
@@ -14,38 +14,38 @@ serde-wasm-bindgen = "0.6"
 console_error_panic_hook = "0.1.7"
 rinee-core = { path = "rinee-core" }
 web-sys = { version = "0.3.107", features = [
-  "AddEventListenerOptions",
-  "ClipboardEvent",
-  "console",
-  "DomTokenList",
-  "DragEvent",
-  "CompositionEvent",
-  "File",
-  "FileList",
-  "CssStyleDeclaration",
-  "DataTransfer",
-  "Document",
-  "DomRect",
-  "DomRectList",
-  "Element",
-  "Event",
-  "EventTarget",
-  "HtmlCollection",
-  "HtmlElement",
-  "HtmlInputElement",
-  "HtmlTemplateElement",
-  "DocumentFragment",
-  "InputEvent",
-  "KeyboardEvent",
-  "MouseEvent",
-  "Node",
-  "NodeList",
-  "Range",
-  "Storage",
-  "Selection",
-  "StaticRange",
-  "Text",
-  "Window",
+    "AddEventListenerOptions",
+    "ClipboardEvent",
+    "console",
+    "DomTokenList",
+    "DragEvent",
+    "CompositionEvent",
+    "File",
+    "FileList",
+    "CssStyleDeclaration",
+    "DataTransfer",
+    "Document",
+    "DomRect",
+    "DomRectList",
+    "Element",
+    "Event",
+    "EventTarget",
+    "HtmlCollection",
+    "HtmlElement",
+    "HtmlInputElement",
+    "HtmlTemplateElement",
+    "DocumentFragment",
+    "InputEvent",
+    "KeyboardEvent",
+    "MouseEvent",
+    "Node",
+    "NodeList",
+    "Range",
+    "Storage",
+    "Selection",
+    "StaticRange",
+    "Text",
+    "Window",
 ] }
 
 [workspace]
