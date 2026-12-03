@@ -97,13 +97,9 @@ fn main() {
             ("theme_system".to_owned(), true),
             ("toggle_auto_save".to_owned(), false),
             ("toggle_files".to_owned(), false),
-            ("toggle_focus_mode".to_owned(), false),
             ("toggle_outline".to_owned(), false),
             ("toggle_pair_brackets".to_owned(), true),
-            ("toggle_source_mode".to_owned(), false),
-            ("toggle_sources".to_owned(), false),
-            ("toggle_spellcheck".to_owned(), true),
-            ("toggle_typewriter_mode".to_owned(), false)
+            ("toggle_spellcheck".to_owned(), true)
         ]
     );
     let mut ids: Vec<String> = shown.into_iter().map(|(id, _)| id).collect();
@@ -121,13 +117,9 @@ fn main() {
             ("theme_system".to_owned(), true),
             ("toggle_auto_save".to_owned(), true),
             ("toggle_files".to_owned(), false),
-            ("toggle_focus_mode".to_owned(), false),
             ("toggle_outline".to_owned(), false),
             ("toggle_pair_brackets".to_owned(), true),
-            ("toggle_source_mode".to_owned(), false),
-            ("toggle_sources".to_owned(), false),
-            ("toggle_spellcheck".to_owned(), false),
-            ("toggle_typewriter_mode".to_owned(), false)
+            ("toggle_spellcheck".to_owned(), false)
         ]
     );
     // The Files panel's menu for a document, and for a folder.
@@ -156,5 +148,18 @@ fn main() {
         folder,
         [("new_in:/w/notes".to_owned(), "New Document".to_owned()), ("reveal:/w/notes".to_owned(), reveal.to_owned())]
     );
+    // The document's: the clipboard's native items, then Add Source….
+    let editor = rinee_lib::menu::editor_menu(app.handle()).expect("editor menu").items().unwrap();
+    let kinds: Vec<&str> = editor
+        .iter()
+        .map(|i| match i {
+            MenuItemKind::Predefined(_) => "native",
+            MenuItemKind::MenuItem(_) => "item",
+            _ => "other",
+        })
+        .collect();
+    assert_eq!(kinds, ["native", "native", "native", "native", "native", "item"]);
+    let add = editor.last().and_then(|i| i.as_menuitem()).expect("Add Source…");
+    assert_eq!((add.id().0.as_str(), add.text().unwrap().as_str()), ("add_source", "Add Source…"));
     println!("menu: ok");
 }

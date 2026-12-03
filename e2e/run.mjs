@@ -1164,22 +1164,6 @@ try {
     await sleep(50);
     await inView("document.querySelectorAll('.editor .b.blank')[1]");
   }, blanks.replace("\n\n\n\np", "\n\n‸\n\np") + "‸");
-  // As a click on text, a click on a formula in view leaves it where it is.
-  const amid = "p\n\n".repeat(40) + "$drawn$ here\n\n" + "p\n\n".repeat(100) + "End";
-  await test("in typewriter mode a formula clicked in view stays where it is", amid + "‸", async () => {
-    const typewriter = () => evaluate(`__listeners["menu"][0]({ payload: "toggle_typewriter_mode" })`);
-    const fromTop = (find) => `${find}.getBoundingClientRect().top - document.querySelector('.editor').parentElement.getBoundingClientRect().top`;
-    await typewriter();
-    try {
-      const find = await shown(".w.math");
-      await evaluate(`document.querySelector('.editor').parentElement.scrollTop += ${fromTop(find)} - 100`);
-      await clickIn(".w.math");
-      const at = await evaluate(fromTop("document.querySelector('.mathsrc')"));
-      if (Math.abs(at - 100) > 10) throw new Error(`the formula moved to ${at}px from the top`);
-    } finally {
-      await typewriter();
-    }
-  }, amid.replace("$ here", "‸$ here"));
   await test("double-clicking a formula edits it, selecting nothing", "Intro\n\n$$\ndrawn +\n  ∑ α\n$$\n\nEnd‸", async () => {
     const [x, y] = await clickIn(".w.math.display");
     const mouse = (type, buttons) => send("Input.dispatchMouseEvent", { type, x, y, button: "left", buttons, clickCount: 2 });
@@ -1612,21 +1596,18 @@ try {
   }
 
   {
-    // Increase Contrast and Reduce Motion, in both themes.
+    // Increase Contrast, in both themes.
     const muted = "getComputedStyle(document.documentElement).getPropertyValue('--muted').trim()";
     const plain = await evaluate(muted);
-    await send("Emulation.setEmulatedMedia", { features: [...LIGHT, { name: "prefers-contrast", value: "more" }, { name: "prefers-reduced-motion", value: "reduce" }] });
+    await send("Emulation.setEmulatedMedia", { features: [...LIGHT, { name: "prefers-contrast", value: "more" }] });
     const light = await evaluate(muted);
     await evaluate("document.documentElement.setAttribute('data-theme', 'dark')");
     const dark = await evaluate(muted);
     await evaluate("document.documentElement.removeAttribute('data-theme')");
-    const fade = "(e => { e.classList.add('focus'); const t = getComputedStyle(e.querySelector('.b')).transitionDuration; e.classList.remove('focus'); return t; })(document.querySelector('.editor'))";
-    const still = await evaluate(fade);
     await send("Emulation.setEmulatedMedia", { features: LIGHT });
-    const fades = await evaluate(fade);
-    const ok = plain === "#8b949e" && light === "#57606a" && dark === "#adb5bd" && still === "0s" && fades === "0.2s";
+    const ok = plain === "#8b949e" && light === "#57606a" && dark === "#adb5bd";
     results.push(ok);
-    console.log(ok ? "  ok  Increase Contrast strengthens faint text; Reduce Motion stops the fade" : `FAIL  contrast/motion (${plain} ${light} ${dark} ${still} ${fades})`);
+    console.log(ok ? "  ok  Increase Contrast strengthens faint text" : `FAIL  contrast (${plain} ${light} ${dark})`);
   }
   {
     // Windows High Contrast: a toggle that is on, a picked item and
@@ -2091,11 +2072,11 @@ try {
     console.log(ok ? "  ok  a sidebar's edge drags to another width, remembered, or hides it" : `FAIL  sidebar width (${[w0, dragged, saved, arrowed, reset, narrowest, dimmed, hidden, reopened]})`);
   }
   {
-    // View › Sources lists the declared sources; the search narrows them,
+    // The Sources pane lists the declared sources; the search narrows them,
     // and one clicked opens to be edited, its Show selecting its declaration.
     await reloadApp();
     await load("@source(knuth, type=book, title=\"The TeXbook\", year=1984)\n@source(lamport, type=book, title=\"LaTeX\")\n\nSee @cite(knuth).\n\n@references()", 0);
-    await evaluate(`__listeners["menu"][0]({ payload: "toggle_sources" })`);
+    await evaluate("document.querySelector('.status-sources').click()");
     await sleep(100);
     const items = () => evaluate("[...document.querySelectorAll('.source-item')].map(i => i.textContent).join(' / ')");
     const listed = await items();
@@ -2109,19 +2090,19 @@ try {
     await evaluate("document.querySelector('.source-goto').click()");
     await sleep(50);
     const sel = await evaluate("Array.from(wasmBindings.rinee_selection()).join()");
-    await evaluate(`__listeners["menu"][0]({ payload: "toggle_sources" })`);
+    await evaluate("document.querySelector('.status-sources').click()");
     const ok = listed === "knuthThe TeXbook, 1984. / lamportnot citedLaTeX." && remembered === "1"
       && searched === "lamportnot citedLaTeX." && opened === "@source(lamport, type=book, title=\"LaTeX\")" && sel === "58,100";
     results.push(ok);
-    console.log(ok ? "  ok  the Sources panel lists, searches and goes to sources" : `FAIL  sources panel (${JSON.stringify([listed, remembered, searched, opened, sel])})`);
+    console.log(ok ? "  ok  the Sources pane lists, searches and goes to sources" : `FAIL  sources panel (${JSON.stringify([listed, remembered, searched, opened, sel])})`);
   }
   {
-    // The Sources panel edits, adds and removes declarations, each one
+    // The Sources pane edits, adds and removes declarations, each one
     // undoable edit that keeps the caret where it was.
     await reloadApp();
     const doc = "@source(a, type=book, title=\"A\")\n\nSee @cite(a) and more.";
     await load(doc);
-    await evaluate(`__listeners["menu"][0]({ payload: "toggle_sources" })`);
+    await evaluate("document.querySelector('.status-sources').click()");
     await sleep(100);
     const text = () => evaluate("wasmBindings.rinee_text()");
     const write = (t) => evaluate(`(a => { a.value = ${JSON.stringify(t)}; a.dispatchEvent(new Event("input", { bubbles: true })); })(document.querySelector(".source-text"))`);
@@ -2144,7 +2125,7 @@ try {
     await evaluate(`__listeners["menu"][0]({ payload: "undo" })`);
     await sleep(50);
     const undone = await text();
-    await evaluate(`__listeners["menu"][0]({ payload: "toggle_sources" })`);
+    await evaluate("document.querySelector('.status-sources').click()");
     const alpha = "@source(a, type=book, title=\"Alpha\")";
     const b = "@source(b, type=novel, title=\"B\")";
     const ok = edited === `${alpha}\n\nSee @cite(a) and more.` && caret === `${doc.length + 4},${doc.length + 4}`
@@ -2152,7 +2133,7 @@ try {
       && added === `${alpha}\n${b}\n\nSee @cite(a) and more.` && errors === "`novel` isn't a type of work"
       && removed === edited && undone === added;
     results.push(ok);
-    console.log(ok ? "  ok  the Sources panel edits, adds and removes sources" : `FAIL  sources editing (${JSON.stringify([edited, caret, template, added, errors, removed, undone])})`);
+    console.log(ok ? "  ok  the Sources pane edits, adds and removes sources" : `FAIL  sources editing (${JSON.stringify([edited, caret, template, added, errors, removed, undone])})`);
   }
   {
     // In a narrow window the sidebars give way, the document keeping room.
@@ -2192,6 +2173,142 @@ try {
     results.push(ok);
     console.log(ok ? "  ok  the status bar's button shows and hides the Files sidebar" : `FAIL  sidebar button (${[before, shown, remembered, hidden, ticked]})`);
   }
+  {
+    // The button at the status bar's other end shows and hides the Sources
+    // pane, closed at first, its state told and remembered; no menu ticks it.
+    await evaluate("localStorage.removeItem('rinee.sources')");
+    await reloadApp();
+    await load("One two.", 3);
+    const state = () => evaluate("JSON.stringify([!!document.querySelector('.sources'), document.querySelector('.status-sources').getAttribute('aria-pressed')])");
+    const before = await state();
+    const last = await evaluate("(f => f.lastElementChild.classList.contains('status-sources'))(document.querySelector('footer.status'))");
+    await evaluate("__args.set_menu_checked = null; document.querySelector('.status-sources').click()");
+    await sleep(50);
+    const shown = await state();
+    const remembered = await evaluate("localStorage.getItem('rinee.sources')");
+    await reloadApp();
+    const reopened = await state();
+    await evaluate("document.querySelector('.status-sources').click()");
+    await sleep(50);
+    const hidden = await state();
+    const ticked = await evaluate("JSON.stringify(__args.set_menu_checked)");
+    const ok = before === '[false,"false"]' && last && shown === '[true,"true"]' && remembered === "1"
+      && reopened === '[true,"true"]' && hidden === '[false,"false"]' && !ticked.includes("sources");
+    results.push(ok);
+    console.log(ok ? "  ok  the status bar's right button shows and hides the Sources pane" : `FAIL  sources button (${[before, last, shown, remembered, reopened, hidden, ticked]})`);
+  }
+  {
+    // The Sources pane's edge: dragged left it widens, right it narrows,
+    // never past half the window, and near the window's right edge it
+    // closes, to open again at its width before. A narrower window narrows
+    // it. The document keeps its text, selection and scroll throughout.
+    await evaluate("localStorage.removeItem('rinee.sources'); localStorage.removeItem('rinee.sources.width')");
+    await reloadApp();
+    const paras = Array.from({ length: 80 }, (_, i) => `Paragraph ${i + 1}.`).join("\n\n");
+    await load(paras, 0);
+    const at = paras.indexOf("Paragraph 40.");
+    await evaluate(`wasmBindings.rinee_select(${at}, ${at + 9})`);
+    await evaluate("document.querySelector('.editor').parentElement.scrollTop = 600");
+    await sleep(50);
+    const editorState = () => evaluate(`JSON.stringify([wasmBindings.rinee_text().length, Array.from(wasmBindings.rinee_selection()).join(),
+      document.querySelector('.editor').parentElement.scrollTop, document.querySelector('.status-file').textContent.includes('edited')])`);
+    const before = await editorState();
+    const width = () => evaluate("document.querySelector('.sources') ? Math.round(document.querySelector('.sources').getBoundingClientRect().width) : 0");
+    const half = await evaluate("Math.floor(innerWidth / 2)");
+    const drag = async (to) => {
+      const [x, y] = await evaluate("(r => [r.left + r.width / 2, r.top + 100])(document.querySelector('.sources').previousElementSibling.getBoundingClientRect())");
+      const target = typeof to === "function" ? to(x) : x + to;
+      const mouse = (type, mx) => send("Input.dispatchMouseEvent", { type, x: mx, y, button: "left", buttons: type === "mouseReleased" ? 0 : 1, clickCount: 1 });
+      await mouse("mousePressed", x);
+      await sleep(30);
+      await mouse("mouseMoved", (x + target) / 2);
+      await mouse("mouseMoved", target);
+      await sleep(30);
+      const during = [await width(), await evaluate("document.querySelector('.app').classList.contains('collapsing')")];
+      await mouse("mouseReleased", target);
+      await sleep(50);
+      return during;
+    };
+    await evaluate("document.querySelector('.status-sources').click()");
+    await sleep(50);
+    const opened = await width();
+    await drag(-100);
+    const wider = await width();
+    await drag(60);
+    const narrower = await width();
+    const [dragging] = await drag(-2000);
+    const widest = await width();
+    await send("Emulation.setDeviceMetricsOverride", { width: 700, height: 600, deviceScaleFactor: 1, mobile: false });
+    await sleep(100);
+    const small = await width();
+    const fits = await evaluate("document.documentElement.scrollWidth <= 700 && document.querySelector('.sources').scrollWidth <= document.querySelector('.sources').clientWidth");
+    await send("Emulation.clearDeviceMetricsOverride", {});
+    await sleep(100);
+    const [nearEdge, dimmed] = await drag(() => half * 2 - 30);
+    const closed = await evaluate("JSON.stringify([!!document.querySelector('.sources'), document.querySelector('.status-sources').getAttribute('aria-pressed')])");
+    await evaluate("document.querySelector('.status-sources').click()");
+    await sleep(50);
+    const reopened = await width();
+    const after = await editorState();
+    await evaluate("document.querySelector('.status-sources').click(); localStorage.removeItem('rinee.sources.width')");
+    const ok = opened === 280 && wider === 380 && narrower === 320 && dragging === half && widest === half
+      && small === 350 && fits && nearEdge === 160 && dimmed && closed === '[false,"false"]' && reopened === half
+      && before === after && JSON.parse(after)[2] === 600 && !JSON.parse(after)[3];
+    results.push(ok);
+    console.log(ok ? "  ok  the Sources pane resizes up to half the window and closes near the edge" : `FAIL  sources resize (${JSON.stringify([opened, wider, narrower, dragging, half, widest, small, fits, nearEdge, dimmed, closed, reopened, before, after])})`);
+  }
+  {
+    // A right click in the document asks for its own menu, in place of the
+    // browser's, and changes nothing.
+    await reloadApp();
+    await load("See @cite(a) here.", 4);
+    const [x, y] = await evaluate("(r => [r.left + 20, r.top + r.height / 2])(document.querySelector('.editor .b').getBoundingClientRect())");
+    await evaluate("__calls.length = 0; window.__menuPrevented = null; document.addEventListener('contextmenu', e => { window.__menuPrevented = e.defaultPrevented; }, { once: true })");
+    await send("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "right", buttons: 2, clickCount: 1 });
+    await sleep(30);
+    await send("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: "right", buttons: 0, clickCount: 1 });
+    await sleep(50);
+    const asked = await evaluate(calls("editor_menu"));
+    const prevented = await evaluate("window.__menuPrevented");
+    const text = await evaluate("wasmBindings.rinee_text()");
+    const ok = asked === "editor_menu" && prevented === true && text === "See @cite(a) here.";
+    results.push(ok);
+    console.log(ok ? "  ok  a right click in the document shows its own menu" : `FAIL  editor menu (${JSON.stringify([asked, prevented, text])})`);
+  }
+  {
+    // Its Add Source… opens the Sources pane, closed or open, at a new
+    // declaration with the id selected, to be typed over and saved.
+    await evaluate("localStorage.removeItem('rinee.sources')");
+    await reloadApp();
+    const doc = "@source(a, type=book, title=\"A\")\n\nSee @cite(a) and more.";
+    await load(doc, doc.length);
+    const addSource = () => evaluate(`__listeners["menu"][0]({ payload: "add_source" })`);
+    const form = () => evaluate(`(a => a ? JSON.stringify([document.activeElement === a, a.value, a.selectionStart, a.selectionEnd,
+      document.querySelectorAll('.source-form').length]) : "none")(document.querySelector('.source-text'))`);
+    const closed = await evaluate("!!document.querySelector('.sources')");
+    await addSource();
+    await sleep(100);
+    const fromClosed = await form();
+    await type("smith");
+    await key("Enter", { cmd: true });
+    await sleep(50);
+    const saved = await evaluate("wasmBindings.rinee_text()");
+    // Open, and another source being edited: the new one takes its place.
+    await evaluate("document.querySelector('.source-item').click()");
+    await sleep(50);
+    await addSource();
+    await sleep(100);
+    const fromOpen = await form();
+    await key("Escape");
+    await sleep(50);
+    const back = await evaluate("document.activeElement === document.querySelector('.editor')");
+    await evaluate("document.querySelector('.status-sources').click()");
+    const fresh = JSON.stringify([true, '@source(id, type=book, title="")', 8, 10, 1]);
+    const ok = !closed && fromClosed === fresh && fromOpen === fresh
+      && saved === "@source(a, type=book, title=\"A\")\n@source(smith, type=book, title=\"\")\n\nSee @cite(a) and more." && back;
+    results.push(ok);
+    console.log(ok ? "  ok  Add Source… opens the Sources pane at a new source" : `FAIL  add source (${JSON.stringify([closed, fromClosed, saved, fromOpen, back])})`);
+  }
 
   console.log("help");
   {
@@ -2208,75 +2325,6 @@ try {
       const shot = await send("Page.captureScreenshot", { format: "png" });
       writeFileSync(process.env.GUIDE_SHOT, Buffer.from(shot.data, "base64"));
     }
-  }
-
-  {
-    await reloadApp();
-    await load("# One\n\nTwo is being written.\n\nThree", 10);
-    await evaluate(`__listeners["menu"][0]({ payload: "toggle_focus_mode" })`);
-    await sleep(400);
-    // Blank lines between blocks are blocks of their own: look at those with text.
-    const opacity = `[...document.querySelectorAll('.editor > .b')].filter(b => b.textContent.trim()).map(b => getComputedStyle(b).opacity).join()`;
-    const on = await evaluate(opacity);
-    const menu = await evaluate("JSON.stringify(__args.set_menu_checked)");
-    if (process.env.FOCUS_SHOT) {
-      const shot = await send("Page.captureScreenshot", { format: "png" });
-      writeFileSync(process.env.FOCUS_SHOT, Buffer.from(shot.data, "base64"));
-    }
-    await evaluate(`__listeners["menu"][0]({ payload: "toggle_focus_mode" })`);
-    await sleep(400);
-    const off = await evaluate(opacity);
-    const ok = on === "0.3,1,0.3" && off === "1,1,1" && menu === '{"id":"toggle_focus_mode","checked":true}';
-    results.push(ok);
-    console.log(ok ? "  ok  focus mode fades all but the block being written" : `FAIL  focus mode (${on} / ${off} / ${menu})`);
-  }
-
-  {
-    // Source mode shows every block's Rin source, wherever the caret is.
-    await reloadApp();
-    const src = "# One\n\nSome **bold** and $x$.\n\n| a | b |\n|---|---|\n| 1 | 2 |\n";
-    await load(src, 0);
-    const shown = "document.querySelector('.editor').innerText";
-    const before = await evaluate(shown);
-    await evaluate(`__listeners["menu"][0]({ payload: "toggle_source_mode" })`);
-    await sleep(50);
-    const source = await evaluate(shown);
-    const menu = await evaluate("JSON.stringify(__args.set_menu_checked)");
-    // Still an editor: typing goes where the caret is.
-    await type("!");
-    const typed = (await state()).text;
-    await evaluate(`__listeners["menu"][0]({ payload: "toggle_source_mode" })`);
-    await sleep(50);
-    const after = await evaluate(shown);
-    const all = ["Some **bold** and $x$.", "| a | b |", "|---|---|"].every(t => source.includes(t));
-    const ok = all && !before.includes("**") && !after.includes("**") && typed === "!" + src &&
-      menu === '{"id":"toggle_source_mode","checked":true}';
-    results.push(ok);
-    console.log(ok ? "  ok  source mode shows all the Rin source" : `FAIL  source mode (${JSON.stringify(source)} / ${JSON.stringify(after)} / ${menu} / ${JSON.stringify(typed)})`);
-  }
-
-  {
-    await reloadApp();
-    const paras = Array.from({ length: 80 }, (_, i) => `Paragraph ${i + 1}.`).join("\n\n");
-    const fromMiddle = `(() => {
-      const r = getSelection().getRangeAt(0).getBoundingClientRect();
-      const v = document.querySelector('.editor').parentElement.getBoundingClientRect();
-      return Math.round((r.top + r.bottom) / 2 - (v.top + v.bottom) / 2);
-    })()`;
-    // Without the mode, typing only keeps the line in view.
-    await load(paras, paras.indexOf("Paragraph 50.") + 9);
-    await type("x");
-    await sleep(100);
-    const plain = await evaluate(fromMiddle);
-    await load(paras, paras.indexOf("Paragraph 50.") + 9);
-    await evaluate(`__listeners["menu"][0]({ payload: "toggle_typewriter_mode" })`);
-    await type("x");
-    await sleep(100);
-    const offset = await evaluate(fromMiddle);
-    await evaluate(`__listeners["menu"][0]({ payload: "toggle_typewriter_mode" })`);
-    const ok = Math.abs(offset) <= 12 && Math.abs(plain) > 100;
-    results.push(ok);
-    console.log(ok ? "  ok  typewriter mode keeps the typed line at the middle" : `FAIL  typewriter mode (caret ${offset}px from the middle; ${plain}px without it)`);
   }
 
   {

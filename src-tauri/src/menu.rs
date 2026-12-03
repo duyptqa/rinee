@@ -24,31 +24,18 @@ pub const QUIT: &str = "quit";
 /// Settings shown with a check mark; they are on unless `checked` says
 /// otherwise, except those in `OFF_BY_DEFAULT`. (The sidebars are each
 /// window's: the window in front shows its own.)
-pub const SETTINGS: [&str; 12] = [
+pub const SETTINGS: [&str; 8] = [
     "theme_dark",
     "theme_light",
     "theme_system",
     "toggle_auto_save",
     "toggle_files",
-    "toggle_focus_mode",
     "toggle_outline",
     "toggle_pair_brackets",
-    "toggle_source_mode",
-    "toggle_sources",
     "toggle_spellcheck",
-    "toggle_typewriter_mode",
 ];
-pub const OFF_BY_DEFAULT: [&str; 9] = [
-    "theme_dark",
-    "theme_light",
-    "toggle_auto_save",
-    "toggle_files",
-    "toggle_focus_mode",
-    "toggle_outline",
-    "toggle_source_mode",
-    "toggle_sources",
-    "toggle_typewriter_mode",
-];
+pub const OFF_BY_DEFAULT: [&str; 5] =
+    ["theme_dark", "theme_light", "toggle_auto_save", "toggle_files", "toggle_outline"];
 
 /// Makes `menu` the menu bar. On macOS its Window menu then lists the open
 /// windows, to switch between them.
@@ -263,10 +250,6 @@ pub fn build<R: Runtime>(
     let view = SubmenuBuilder::new(app, "View")
         .item(&setting("toggle_files", "Files", Some("CmdOrCtrl+Shift+F"))?)
         .item(&setting("toggle_outline", "Outline", Some("CmdOrCtrl+Shift+O"))?)
-        .item(&setting("toggle_sources", "Sources", Some("CmdOrCtrl+Shift+B"))?)
-        .item(&setting("toggle_source_mode", "Source Mode", Some("CmdOrCtrl+/"))?)
-        .item(&setting("toggle_focus_mode", "Focus Mode", Some("F8"))?)
-        .item(&setting("toggle_typewriter_mode", "Typewriter Mode", Some("F9"))?)
         .item(&setting("toggle_spellcheck", "Check Spelling", None)?)
         .item(&appearance)
         .separator()
@@ -291,6 +274,23 @@ pub fn file_menu<R: Runtime>(app: &AppHandle<R>, path: &str, document: bool) -> 
     }
     menu.append(&MenuItemBuilder::with_id(format!("{REVEAL}{path}"), reveal).build(app)?)?;
     Ok(menu)
+}
+
+/// The menu a right click in the document shows: the native clipboard
+/// items, as in the Edit menu, then Add Source…, which opens the Sources
+/// pane at a new declaration.
+pub fn editor_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
+    Menu::with_items(
+        app,
+        &[
+            &PredefinedMenuItem::cut(app, None)?,
+            &PredefinedMenuItem::copy(app, None)?,
+            &PredefinedMenuItem::paste(app, None)?,
+            &PredefinedMenuItem::select_all(app, None)?,
+            &PredefinedMenuItem::separator(app)?,
+            &MenuItemBuilder::with_id("add_source", "Add Source…").build(app)?,
+        ],
+    )
 }
 
 fn open_recent<R: Runtime>(app: &AppHandle<R>, recent: &[String]) -> tauri::Result<Submenu<R>> {

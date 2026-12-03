@@ -132,25 +132,6 @@ body {
   cursor: help;
 }
 
-/* Typewriter mode: room for the last line to reach the middle. */
-.editor.typewriter {
-  padding-bottom: 50vh;
-}
-
-/* Focus mode: only the block being written stays sharp. */
-.editor.focus > .b {
-  transition: opacity 0.2s;
-}
-.editor.focus > .b:not(.on) {
-  opacity: 0.3;
-}
-/* Reduce Motion: it dims at once instead of fading. */
-@media (prefers-reduced-motion: reduce) {
-  .editor.focus > .b {
-    transition: none;
-  }
-}
-
 /* ---- reference completion ---- */
 
 .completion {
@@ -228,8 +209,14 @@ body {
   background: var(--accent);
   opacity: 0.6;
 }
+/* The Sources pane's edge, at its left: mostly over the pane, clear of
+   the document's scroll bar. */
+.sidebar-edge:has(+ .sources) {
+  margin: 0 -6px 0 -1px;
+}
 /* A sidebar that will be hidden when the drag lets go. */
-.app.collapsing .outline:has(+ .sidebar-edge.active) {
+.app.collapsing .outline:has(+ .sidebar-edge.active),
+.app.collapsing .sidebar-edge.active + .sources {
   opacity: 0.4;
 }
 .app.resizing,
@@ -284,12 +271,16 @@ body {
   color: var(--muted);
 }
 
-/* ---- the Sources panel, at the right ---- */
+/* ---- the Sources pane, at the right ---- */
 
 .sources {
-  width: 280px;
-  flex-shrink: 0;
-  max-width: calc(50vw - 140px);
+  /* Never more than half the window, as dragging keeps it, and narrower
+     still where the document would have less than its 280px (see
+     .scroller): it gives way first. */
+  max-width: 50vw;
+  min-width: 0;
+  box-sizing: border-box;
+  overflow-x: hidden;
   overflow-y: auto;
   padding: 16px 8px;
   border-left: 1px solid var(--faint);
@@ -311,6 +302,8 @@ body {
 .source-item {
   display: block;
   width: 100%;
+  /* A long id or title wraps, however narrow the pane. */
+  overflow-wrap: anywhere;
   padding: 6px 10px;
   border: 0;
   border-radius: 5px;
@@ -357,6 +350,7 @@ body {
   color: var(--fg);
 }
 .source-errors {
+  overflow-wrap: anywhere;
   margin: 0 0 4px;
   padding: 0 10px 0 24px;
   color: #d1242f;
@@ -380,6 +374,7 @@ body {
 }
 .source-actions {
   display: flex;
+  flex-wrap: wrap;
   gap: 6px;
   margin-top: 4px;
 }
@@ -868,6 +863,10 @@ code.i {
 }
 .status-sidebar:not(.on) .status-sidebar-fill {
   opacity: 0;
+}
+/* Its mirror, at the right end, for the Sources pane. */
+.status-sources {
+  margin: -2px -6px -2px 0;
 }
 /* The document's errors and warnings; a click shows the next one. */
 .status-problems {

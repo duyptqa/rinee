@@ -49,6 +49,10 @@ struct Ui {
     find: Find,
     outline_open: RwSignal<bool>,
     sources_open: RwSignal<bool>,
+    /// The source being edited in the Sources pane (`Some(None)` for a new
+    /// one), and its declaration as edited so far.
+    source_editing: RwSignal<Option<Option<String>>>,
+    source_text: RwSignal<String>,
     files_open: RwSignal<bool>,
     /// What the Files panel shows.
     files: RwSignal<FileTree>,
@@ -75,21 +79,14 @@ const PAIR_KEY: &str = "rinee.pairBrackets";
 /// Where the auto save setting is remembered; unlike the others, it is
 /// off until turned on.
 const AUTOSAVE_KEY: &str = "rinee.autoSave";
-/// Where the focus mode setting is remembered; off until turned on.
-const FOCUS_KEY: &str = "rinee.focusMode";
-/// Where the typewriter mode setting is remembered; off until turned on.
-const TYPEWRITER_KEY: &str = "rinee.typewriterMode";
-/// Where the source mode setting is remembered; off until turned on.
-const SOURCE_KEY: &str = "rinee.sourceMode";
 
 /// Whether a remembered setting is on: on unless turned off, except auto
-/// save and the focus, typewriter and source modes, which are off unless
-/// turned on.
+/// save, which is off unless turned on.
 fn setting_on(key: &str) -> bool {
     let stored = local_storage().and_then(|s| s.get_item(key).ok().flatten());
     match stored.as_deref() {
         Some(v) => v != "0",
-        None => ![AUTOSAVE_KEY, FOCUS_KEY, TYPEWRITER_KEY, SOURCE_KEY].contains(&key),
+        None => key != AUTOSAVE_KEY,
     }
 }
 
@@ -154,9 +151,6 @@ fn show_setting(id: &'static str, on: bool) {
 fn apply_setting(id: &str, on: bool) {
     let Some(ed) = editor() else { return };
     match id {
-        "toggle_typewriter_mode" => ed.borrow_mut().set_typewriter(on),
-        "toggle_source_mode" => ed.borrow_mut().set_source_mode(on),
-        "toggle_focus_mode" => ed.borrow().set_focus_mode(on),
         "toggle_spellcheck" => ed.borrow().set_spellcheck(on),
         "toggle_pair_brackets" => ed.borrow_mut().set_pair_brackets(on),
         "toggle_auto_save" => AUTOSAVE_PAUSED.set(false),
@@ -213,27 +207,54 @@ fn apply_zoom(z: f64) {
 /// Where the outline sidebar's visibility is remembered.
 const OUTLINE_KEY: &str = "rinee.outline";
 const FILES_KEY: &str = "rinee.files";
-/// Where the Sources panel's visibility is remembered.
+/// Where the Sources pane's visibility is remembered.
 const SOURCES_KEY: &str = "rinee.sources";
 /// Where the sidebars' widths, as last dragged, are remembered.
 const FILES_WIDTH_KEY: &str = "rinee.files.width";
 const OUTLINE_WIDTH_KEY: &str = "rinee.outline.width";
+const SOURCES_WIDTH_KEY: &str = "rinee.sources.width";
 /// A sidebar's width at first, and how narrow or wide it can be dragged.
 const SIDEBAR_WIDTH: f64 = 240.0;
 const SIDEBAR_MIN: f64 = 160.0;
 const SIDEBAR_MAX: f64 = 480.0;
 /// Dragged narrower than this, a sidebar is hidden instead.
 const SIDEBAR_COLLAPSE: f64 = 80.0;
+/// The Sources pane's width at first.
+const SOURCES_WIDTH: f64 = 280.0;
+
+/// Whether the sidebar whose width is remembered under `key` is the
+/// Sources pane, at the right: dragged left, it widens.
+fn at_right(key: &str) -> bool {
+    key == SOURCES_WIDTH_KEY
+}
+
+/// The usual width of the sidebar remembered under `key`.
+fn usual_width(key: &str) -> f64 {
+    if at_right(key) { SOURCES_WIDTH } else { SIDEBAR_WIDTH }
+}
+
+/// `w` made a width the sidebar remembered under `key` can have: the
+/// Sources pane is never more than half the window (as its style keeps
+/// it while the window is resized), the others than `SIDEBAR_MAX`.
+fn fit_width(key: &str, w: f64) -> f64 {
+    let widest = if at_right(key) {
+        let window = web_sys::window().and_then(|w| w.inner_width().ok()).and_then(|w| w.as_f64());
+        window.map_or(SIDEBAR_MAX, |w| (w / 2.0).floor())
+    } else {
+        SIDEBAR_MAX
+    };
+    w.max(SIDEBAR_MIN).min(widest).round()
+}
 
 /// A sidebar's width as last dragged, or the usual one.
 fn saved_width(key: &str) -> f64 {
     let saved = local_storage().and_then(|s| s.get_item(key).ok().flatten()).and_then(|w| w.parse::<f64>().ok());
-    saved.filter(|w| w.is_finite()).map_or(SIDEBAR_WIDTH, |w| w.clamp(SIDEBAR_MIN, SIDEBAR_MAX))
+    fit_width(key, saved.filter(|w| w.is_finite()).unwrap_or_else(|| usual_width(key)))
 }
 
 /// Sets a sidebar's width and remembers it.
 fn set_width(width: RwSignal<f64>, key: &str, w: f64) {
-    let w = w.clamp(SIDEBAR_MIN, SIDEBAR_MAX).round();
+    let w = fit_width(key, w);
     width.set(w);
     if let Some(store) = local_storage() {
         let _ = store.set_item(key, &w.to_string());
@@ -436,6 +457,18 @@ fn reveal_current(nav: &str) {
     } else if at.bottom() > box_.bottom() {
         el.scroll_into_view_with_bool(false);
     }
+}
+
+/// Shows the document's own right-click menu (the clipboard's items and
+/// Add Source…) in place of the browser's.
+fn editor_menu(ev: web_sys::MouseEvent) {
+    if !tauri::available() {
+        return;
+    }
+    ev.prevent_default();
+    spawn_local(async {
+        let _: Result<(), String> = tauri::invoke("editor_menu", &()).await;
+    });
 }
 
 /// Shows the menu for the document (or folder) at `path` that the Files
@@ -1399,21 +1432,6 @@ fn on_menu(ui: Ui, id: &str) {
                 AUTOSAVE_PAUSED.set(false);
             }
         }),
-        "toggle_typewriter_mode" => {
-            let on = toggle_setting(TYPEWRITER_KEY);
-            show_setting("toggle_typewriter_mode", on);
-            apply_setting("toggle_typewriter_mode", on);
-        }
-        "toggle_source_mode" => {
-            let on = toggle_setting(SOURCE_KEY);
-            show_setting("toggle_source_mode", on);
-            apply_setting("toggle_source_mode", on);
-        }
-        "toggle_focus_mode" => {
-            let on = toggle_setting(FOCUS_KEY);
-            show_setting("toggle_focus_mode", on);
-            apply_setting("toggle_focus_mode", on);
-        }
         "toggle_auto_save" => {
             let on = toggle_setting(AUTOSAVE_KEY);
             show_setting("toggle_auto_save", on);
@@ -1506,13 +1524,11 @@ fn on_menu(ui: Ui, id: &str) {
                 let _ = store.set_item(OUTLINE_KEY, if open { "1" } else { "0" });
             }
         }
-        "toggle_sources" => {
-            let open = !ui.sources_open.get_untracked();
-            ui.sources_open.set(open);
-            show_setting("toggle_sources", open);
-            if let Some(store) = local_storage() {
-                let _ = store.set_item(SOURCES_KEY, if open { "1" } else { "0" });
-            }
+        // From the document's right-click menu: a new source, declared in the
+        // Sources pane, opened for it.
+        "add_source" => {
+            show_sources(ui, true);
+            edit_source(ui, None, rinee_core::sources::TEMPLATE.to_owned());
         }
         "find" => ui.find.show(false),
         "replace" => ui.find.show(true),
@@ -1585,6 +1601,8 @@ pub fn App() -> impl IntoView {
         sources_open: RwSignal::new(
             local_storage().and_then(|s| s.get_item(SOURCES_KEY).ok().flatten()).as_deref() == Some("1"),
         ),
+        source_editing: RwSignal::new(None),
+        source_text: RwSignal::new(String::new()),
         files_open: RwSignal::new(
             local_storage().and_then(|s| s.get_item(FILES_KEY).ok().flatten()).as_deref() == Some("1"),
         ),
@@ -1706,15 +1724,17 @@ pub fn App() -> impl IntoView {
     // width and key, where the press began and the width then.
     let files_width = RwSignal::new(saved_width(FILES_WIDTH_KEY));
     let outline_width = RwSignal::new(saved_width(OUTLINE_WIDTH_KEY));
+    let sources_width = RwSignal::new(saved_width(SOURCES_WIDTH_KEY));
     let resizing = RwSignal::new(None::<(RwSignal<f64>, &'static str, f64, f64)>);
     // Dragged well past its narrowest, a sidebar is hidden on letting go,
     // dimmed until then.
     let collapsing = RwSignal::new(false);
     let _resize_move = window_event_listener(leptos::ev::mousemove, move |ev| {
-        let Some((width, _, x0, w0)) = resizing.get_untracked() else { return };
-        let wanted = w0 + f64::from(ev.client_x()) - x0;
+        let Some((width, key, x0, w0)) = resizing.get_untracked() else { return };
+        let moved = f64::from(ev.client_x()) - x0;
+        let wanted = if at_right(key) { w0 - moved } else { w0 + moved };
         collapsing.set(wanted < SIDEBAR_COLLAPSE);
-        width.set(wanted.clamp(SIDEBAR_MIN, SIDEBAR_MAX).round());
+        width.set(fit_width(key, wanted));
     });
     let _resize_end = window_event_listener(leptos::ev::mouseup, move |_| {
         let Some((width, key, _, w0)) = resizing.get_untracked() else { return };
@@ -1723,18 +1743,28 @@ pub fn App() -> impl IntoView {
             // Hidden, as its menu command does, to open at its width before.
             collapsing.set(false);
             width.set(w0);
-            on_menu(ui, if key == FILES_WIDTH_KEY { "toggle_files" } else { "toggle_outline" });
+            match key {
+                FILES_WIDTH_KEY => on_menu(ui, "toggle_files"),
+                OUTLINE_WIDTH_KEY => on_menu(ui, "toggle_outline"),
+                _ => show_sources(ui, false),
+            }
             return;
         }
         set_width(width, key, width.get_untracked());
     });
-    // A sidebar's right edge: dragged, or with the arrow keys, it sets the
-    // width; a double click brings back the usual one.
+    // A sidebar's inner edge (the Sources pane's left one): dragged, or with
+    // the arrow keys, it sets the width; a double click brings back the
+    // usual one.
     let edge = move |width: RwSignal<f64>, key: &'static str, label: &'static str| {
+        let right = at_right(key);
+        let title = if right {
+            "Drag to resize, or to the right to hide. Double-click for the usual width."
+        } else {
+            "Drag to resize, or to the left to hide. Double-click for the usual width."
+        };
         view! {
-            <div class="sidebar-edge" role="separator" aria-orientation="vertical" aria-label=label tabindex="0"
-                title="Drag to resize, or to the left to hide. Double-click for the usual width."
-                aria-valuemin=SIDEBAR_MIN aria-valuemax=SIDEBAR_MAX aria-valuenow=move || width.get()
+            <div class="sidebar-edge" role="separator" aria-orientation="vertical" aria-label=label tabindex="0" title=title
+                aria-valuemin=SIDEBAR_MIN aria-valuemax=move || fit_width(key, f64::INFINITY) aria-valuenow=move || width.get()
                 class:active=move || resizing.with(|r| r.is_some_and(|r| r.0 == width))
                 on:mousedown=move |ev| {
                     ev.prevent_default();
@@ -1743,17 +1773,18 @@ pub fn App() -> impl IntoView {
                     let shown = ev
                         .current_target()
                         .and_then(|t| wasm_bindgen::JsCast::dyn_into::<web_sys::Element>(t).ok())
-                        .and_then(|edge| edge.previous_element_sibling())
-                        .map_or_else(|| width.get_untracked(), |nav| nav.get_bounding_client_rect().width().round());
+                        .and_then(|edge| if right { edge.next_element_sibling() } else { edge.previous_element_sibling() })
+                        .map_or_else(|| width.get_untracked(), |bar| bar.get_bounding_client_rect().width().round());
                     resizing.set(Some((width, key, f64::from(ev.client_x()), shown)));
                 }
-                on:dblclick=move |_| set_width(width, key, SIDEBAR_WIDTH)
+                on:dblclick=move |_| set_width(width, key, usual_width(key))
                 on:keydown=move |ev: web_sys::KeyboardEvent| {
                     let step = match ev.key().as_str() {
                         "ArrowLeft" => -16.0,
                         "ArrowRight" => 16.0,
                         _ => return,
                     };
+                    let step = if right { -step } else { step };
                     ev.prevent_default();
                     set_width(width, key, width.get_untracked() + step);
                 }></div>
@@ -1762,24 +1793,8 @@ pub fn App() -> impl IntoView {
     let section = Memo::new(move |_| ui.status.with(|s| s.section));
     let sources = Memo::new(move |_| ui.status.with(|s| s.sources.clone()));
     let sources_query = RwSignal::new(String::new());
-    // The source being edited in the panel (`Some(None)` for a new one), and
-    // its declaration as edited so far.
-    let source_editing = RwSignal::new(None::<Option<String>>);
-    let source_text = RwSignal::new(String::new());
-    let open_source = move |id: Option<String>, text: String| {
-        source_text.set(text);
-        let new = id.is_none();
-        source_editing.set(Some(id));
-        request_animation_frame(move || {
-            let Some(el) = document().query_selector(".source-text").ok().flatten() else { return };
-            let area: web_sys::HtmlTextAreaElement = wasm_bindgen::JsCast::unchecked_into(el);
-            let _ = area.focus();
-            // A new source's id, to be typed over.
-            if new {
-                let _ = area.set_selection_range(8, 10);
-            }
-        });
-    };
+    let (source_editing, source_text) = (ui.source_editing, ui.source_text);
+    let open_source = move |id: Option<String>, text: String| edit_source(ui, id, text);
     let close_source = move || {
         source_editing.set(None);
         if let Some(ed) = editor() {
@@ -1871,7 +1886,6 @@ pub fn App() -> impl IntoView {
     let show_sidebars = move || {
         show_setting("toggle_files", ui.files_open.get_untracked());
         show_setting("toggle_outline", ui.outline_open.get_untracked());
-        show_setting("toggle_sources", ui.sources_open.get_untracked());
     };
     show_sidebars();
     let _focus = window_event_listener(leptos::ev::focus, move |_| {
@@ -1895,7 +1909,6 @@ pub fn App() -> impl IntoView {
             ("g", true, false, _) => "find_next",
             ("g", true, true, _) => "find_previous",
             ("o", true, true, false) => "toggle_outline",
-            ("b", true, true, false) => "toggle_sources",
             ("=" | "+", true, _, false) => "zoom_in",
             ("-", true, false, false) => "zoom_out",
             ("0" | ")", true, true, false) => "zoom_reset",
@@ -1925,12 +1938,6 @@ pub fn App() -> impl IntoView {
         show_setting("toggle_spellcheck", setting_on(SPELL_KEY));
         show_setting("toggle_pair_brackets", setting_on(PAIR_KEY));
         show_setting("toggle_auto_save", setting_on(AUTOSAVE_KEY));
-        ed.borrow().set_focus_mode(setting_on(FOCUS_KEY));
-        show_setting("toggle_focus_mode", setting_on(FOCUS_KEY));
-        ed.borrow_mut().set_typewriter(setting_on(TYPEWRITER_KEY));
-        show_setting("toggle_typewriter_mode", setting_on(TYPEWRITER_KEY));
-        ed.borrow_mut().set_source_mode(setting_on(SOURCE_KEY));
-        show_setting("toggle_source_mode", setting_on(SOURCE_KEY));
         // Called while the editor is borrowed: must not touch it.
         let last = Rc::new(RefCell::new(None::<(bool, Option<String>)>));
         let recovered = Rc::new(RefCell::new(String::new()));
@@ -2090,11 +2097,12 @@ pub fn App() -> impl IntoView {
                     </nav>
                     {edge(outline_width, OUTLINE_WIDTH_KEY, "Outline width")}
                 </Show>
-                <div class="scroller">
+                <div class="scroller" on:contextmenu=editor_menu>
                     <div class="editor" node_ref=surface></div>
                 </div>
                 <Show when=move || ui.sources_open.get()>
-                    <aside class="sources" aria-label="Sources">
+                    {edge(sources_width, SOURCES_WIDTH_KEY, "Sources width")}
+                    <aside class="sources" aria-label="Sources" style=move || format!("width:{}px", sources_width.get())>
                         <input class="sources-search" type="search" placeholder="Search sources" aria-label="Search sources"
                             autocomplete="off" autocapitalize="off" spellcheck="false" use:no_autocorrect
                             prop:value=move || sources_query.get()
@@ -2466,8 +2474,53 @@ pub fn App() -> impl IntoView {
                         }
                     }}
                 </span>
+                // The Sources pane, at the right, as the Files button is at the left.
+                <button class="status-sidebar status-sources" class:on=move || ui.sources_open.get()
+                    aria-pressed=move || if ui.sources_open.get() { "true" } else { "false" }
+                    aria-label="Sources pane"
+                    title=move || if ui.sources_open.get() { "Hide the Sources pane" } else { "Show the Sources pane" }
+                    on:mousedown=|ev| ev.prevent_default()
+                    on:click=move |_| show_sources(ui, !ui.sources_open.get_untracked())>
+                    <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+                        <rect x="1.5" y="2.5" width="13" height="11" rx="2" fill="none" stroke="currentColor"/>
+                        <path d="M10 2.5v11" stroke="currentColor"/>
+                        <path class="status-sidebar-fill" d="M11 4.5h2.5v7H11z" fill="currentColor"/>
+                    </svg>
+                </button>
             </footer>
         </div>
+    }
+}
+
+/// Opens source `id`'s declaration, `text`, to be edited in the Sources
+/// pane (a new one's with no `id`), the typing going there.
+fn edit_source(ui: Ui, id: Option<String>, text: String) {
+    ui.source_text.set(text);
+    let new = id.is_none();
+    ui.source_editing.set(Some(id));
+    request_animation_frame(move || {
+        let Some(el) = document().query_selector(".source-text").ok().flatten() else { return };
+        let area: web_sys::HtmlTextAreaElement = wasm_bindgen::JsCast::unchecked_into(el);
+        let _ = area.focus();
+        // A new source's id, to be typed over.
+        if new {
+            let _ = area.set_selection_range(8, 10);
+        }
+    });
+}
+
+/// Shows or hides the Sources pane, and remembers which for next time.
+fn show_sources(ui: Ui, open: bool) {
+    // The typing goes back to the document from a pane closing around it.
+    if !open
+        && document().active_element().is_some_and(|el| el.closest(".sources").ok().flatten().is_some())
+        && let Some(ed) = editor()
+    {
+        ed.borrow().focus();
+    }
+    ui.sources_open.set(open);
+    if let Some(store) = local_storage() {
+        let _ = store.set_item(SOURCES_KEY, if open { "1" } else { "0" });
     }
 }
 
