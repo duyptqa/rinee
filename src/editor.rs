@@ -160,6 +160,8 @@ pub struct Editor {
     /// The selection when an IME composition started.
     composing: Option<Selection>,
     pointer_down: bool,
+    /// The last press was on a widget, and put the caret in its source.
+    widget_pressed: bool,
     /// The last selection sync moved a position across hidden syntax, so
     /// the DOM caret must be put back where the buffer says.
     selection_resolved: bool,
@@ -225,6 +227,7 @@ impl Editor {
                 saved_text: String::new(),
                 composing: None,
                 pointer_down: false,
+                widget_pressed: false,
                 selection_resolved: false,
                 key_moved: false,
                 dom_selection: Default::default(),
@@ -720,7 +723,7 @@ impl Editor {
         }
         self.render();
         if let Some(range) = self.search.as_ref().and_then(|s| self.dom_range(s.matches[s.current?].clone())) {
-            self.scroll_into_view(range.get_bounding_client_rect());
+            self.scroll_into_view(range.get_bounding_client_rect(), self.typewriter);
         }
         self.notify();
     }
@@ -1144,7 +1147,7 @@ impl Editor {
 
     fn scroll_to_caret(&self) {
         if let Some(rect) = caret_rect() {
-            self.scroll_into_view(rect);
+            self.scroll_into_view(rect, self.typewriter);
         }
     }
 
@@ -1281,11 +1284,11 @@ impl Editor {
     }
 
     /// Scrolls the editor so `rect` is visible with some margin, or to the
-    /// middle in typewriter mode.
-    fn scroll_into_view(&self, rect: web_sys::DomRect) {
+    /// middle with `centre` (typewriter mode).
+    fn scroll_into_view(&self, rect: web_sys::DomRect, centre: bool) {
         let Some(scroller) = self.root.parent_element() else { return };
         let view = scroller.get_bounding_client_rect();
-        if self.typewriter {
+        if centre {
             let off = (rect.top() + rect.bottom()) / 2.0 - (view.top() + view.bottom()) / 2.0;
             scroller.set_scroll_top(scroller.scroll_top() + off as i32);
             return;
@@ -1532,12 +1535,64 @@ impl Editor {
         if std::mem::take(&mut self.key_moved) {
             self.scroll_to_caret();
         }
-        // Moving away from the reference being typed closes its completion.
-        let head = self.buf.selection();
-        if self.completion.as_ref().is_some_and(|c| !head.is_empty() || head.head != c.range.end) {
+        self.close_stale_completion();
+        self.notify_selection();
+    }
+
+    /// Moving away from the reference being typed closes its completion.
+    fn close_stale_completion(&mut self) {
+        let sel = self.buf.selection();
+        if self.completion.as_ref().is_some_and(|c| !sel.is_empty() || sel.head != c.range.end) {
             self.close_completion();
         }
-        self.notify_selection();
+    }
+
+    fn on_pointer_down(&mut self, e: &MouseEvent) {
+        self.pointer_down = true;
+        self.key_moved = false;
+        self.dragging = None;
+        // The browser puts no caret in a widget (a formula, an image, a
+        // table). A plain press on one puts the caret where its source is
+        // edited, which shows that source, and keeps it in view (the source
+        // can be taller); with shift, the editor's selection, if it has the
+        // focus, extends over all of the widget's source, so as not to split
+        // its delimiters. ⌘-click keeps its meaning (it follows a link in a
+        // table), and text being composed stays where it is.
+        let after_widget = std::mem::take(&mut self.widget_pressed);
+        if e.button() != 0 || e.meta_key() || e.ctrl_key() || self.composing.is_some() {
+            return;
+        }
+        // A double-click's second press lands on the source the first
+        // showed, maybe on a word moved under it: the caret stays put.
+        if after_widget && e.detail() == 2 {
+            e.prevent_default();
+            return;
+        }
+        let Some(target) = e.target().and_then(|t| t.dyn_into::<Node>().ok()) else { return };
+        let (starts, root) = self.map();
+        let extend = e.shift_key() && self.has_focus();
+        // Extending takes all of what shows, a table with the formula in it.
+        let map = dom::Map { root, blocks: &self.elems, starts: &starts };
+        let Some(((start, end), caret)) = map.widget(&target, extend) else { return };
+        e.prevent_default();
+        self.widget_pressed = true;
+        let sel = if extend {
+            let anchor = self.buf.selection().anchor;
+            Selection::new(anchor, if anchor <= start { end } else { start })
+        } else {
+            Selection::caret(caret)
+        };
+        self.buf.set_selection(sel);
+        self.close_stale_completion();
+        self.render();
+        // The press's own focusing was prevented. Placed first, the
+        // selection is what focusing keeps, with no old caret to scroll to.
+        self.apply_selection();
+        let _ = self.root.focus();
+        // Only if out of view: a click doesn't centre in typewriter mode.
+        if let Some(rect) = caret_rect() {
+            self.scroll_into_view(rect, false);
+        }
     }
 
     fn on_pointer_up(&mut self) {
@@ -1545,6 +1600,8 @@ impl Editor {
         if self.sync_selection() && (self.render() || self.selection_resolved) {
             self.apply_selection();
         }
+        // Selection changes while pressed left it open.
+        self.close_stale_completion();
         self.notify_selection();
     }
 
@@ -1832,13 +1889,7 @@ fn install_listeners(ed: &Handle) {
     let me = w.clone();
     listen(&root, "keydown", move |e: KeyboardEvent| with(&me, |ed| ed.on_keydown(&e)));
     let me = w.clone();
-    listen(&root, "mousedown", move |_: MouseEvent| {
-        with(&me, |ed| {
-            ed.pointer_down = true;
-            ed.key_moved = false;
-            ed.dragging = None;
-        })
-    });
+    listen(&root, "mousedown", move |e: MouseEvent| with(&me, |ed| ed.on_pointer_down(&e)));
     let me = w.clone();
     listen(&doc, "mouseup", move |_: MouseEvent| with(&me, |ed| ed.on_pointer_up()));
     let me = w.clone();
@@ -1876,14 +1927,19 @@ fn dom_selection() -> Option<DomSelection> {
     Some((s.anchor_node()?, s.anchor_offset(), s.focus_node()?, s.focus_offset()))
 }
 
-/// Where the caret is on screen. Blocks the editor just created measure
-/// at their placeholder height until the next frame, so read this then.
+/// Where the caret is on screen: the selection's moving end, not all of
+/// it, or, where that measures nothing (a blank line), what holds it.
+/// Blocks the editor just created measure at their placeholder height
+/// until the next frame, so read this then.
 pub fn caret_rect() -> Option<web_sys::DomRect> {
-    let s = web_sys::window()?.get_selection().ok()??;
-    let range = s.get_range_at(0).ok()?;
-    let mut rect = range.get_bounding_client_rect();
+    let window = web_sys::window()?;
+    let s = window.get_selection().ok()??;
+    let node = s.focus_node()?;
+    let caret = window.document()?.create_range().ok()?;
+    caret.set_start(&node, s.focus_offset()).ok()?;
+    caret.collapse_with_to_start(true);
+    let mut rect = caret.get_bounding_client_rect();
     if rect.height() == 0.0
-        && let Some(node) = s.focus_node()
         && let Some(el) = node.dyn_ref::<Element>().cloned().or_else(|| node.parent_element())
     {
         rect = el.get_bounding_client_rect();
