@@ -1,11 +1,16 @@
 //! Calls the commands the way the frontend does: JSON payloads with
-//! camelCase keys through the IPC layer, on Tauri's mock runtime.
+//! camelCase keys, or a request's bytes, through the IPC layer, on Tauri's
+//! mock runtime.
 
 use serde_json::{Value, json};
 use tauri::ipc::{CallbackFn, InvokeBody};
 use tauri::test::{INVOKE_KEY, MockRuntime, get_ipc_response, mock_builder, mock_context, noop_assets};
 use tauri::webview::InvokeRequest;
 use tauri::{Listener, Manager, WebviewWindow, WebviewWindowBuilder};
+
+use rinee_core::export::{FormulaRequest, Request, Target};
+use rinee_core::rinc::math::{Mode, Standalone};
+use rinee_core::session::{ResourceContext, SessionId, Version};
 
 use crate::{AppState, DataDir, handlers};
 
@@ -26,13 +31,22 @@ fn app_in(data: std::path::PathBuf) -> (tauri::App<MockRuntime>, WebviewWindow<M
 }
 
 fn call(window: &WebviewWindow<MockRuntime>, cmd: &str, args: Value) -> Result<Value, Value> {
+    invoke(window, cmd, InvokeBody::Json(args))
+}
+
+/// Calls `cmd` with raw bytes, as the frontend sends a `Uint8Array`.
+fn call_bytes(window: &WebviewWindow<MockRuntime>, cmd: &str, bytes: Vec<u8>) -> Result<Value, Value> {
+    invoke(window, cmd, InvokeBody::Raw(bytes))
+}
+
+fn invoke(window: &WebviewWindow<MockRuntime>, cmd: &str, body: InvokeBody) -> Result<Value, Value> {
     let request = InvokeRequest {
         cmd: cmd.into(),
         callback: CallbackFn(0),
         error: CallbackFn(1),
         // The app's own origin, where app commands are allowed.
         url: if cfg!(windows) { "http://tauri.localhost" } else { "tauri://localhost" }.parse().unwrap(),
-        body: InvokeBody::Json(args),
+        body,
         headers: Default::default(),
         invoke_key: INVOKE_KEY.to_string(),
     };
@@ -115,20 +129,84 @@ fn pasted_and_dropped_images() {
         json!({ "docPath": doc, "name": "image.png", "dataUrl": "data:image/png;base64,iVBORw0K" }),
     );
     assert_eq!(pasted.unwrap(), json!("assets/image.png"));
+    call(&w, "remove_asset", json!({ "docPath": doc, "path": "assets/image.png" })).unwrap();
+    assert!(!dir.join("assets/image.png").exists());
     let src = dir.join("figure.gif");
     std::fs::write(&src, b"GIF89a").unwrap();
     let dropped = call(&w, "import_image", json!({ "docPath": doc, "path": src }));
-    assert_eq!(dropped.unwrap(), json!("figure.gif"));
+    assert_eq!(dropped.unwrap(), json!({ "path": "figure.gif", "copied": false }));
     std::fs::remove_dir_all(dir).ok();
+}
+
+/// Only an image the app copied beside a document is removed, once: not
+/// one that was there already, of whatever name.
+#[test]
+fn only_images_the_app_stored_are_removed() {
+    let (_app, w) = app();
+    let dir = temp_dir("remove");
+    let doc = dir.join("doc.rin").to_string_lossy().into_owned();
+    let remove = |path: &str| call(&w, "remove_asset", json!({ "docPath": doc, "path": path }));
+    std::fs::create_dir_all(dir.join("assets")).unwrap();
+    std::fs::write(dir.join("assets/theirs.png"), b"x").unwrap();
+    assert!(remove("assets/theirs.png").is_err());
+    assert!(dir.join("assets/theirs.png").exists());
+    let outside = temp_dir("remove-src");
+    std::fs::write(outside.join("chart.png"), b"x").unwrap();
+    let dropped = call(&w, "import_image", json!({ "docPath": doc, "path": outside.join("chart.png") })).unwrap();
+    assert_eq!(dropped, json!({ "path": "assets/chart.png", "copied": true }));
+    remove("assets/chart.png").unwrap();
+    assert!(!dir.join("assets/chart.png").exists());
+    // Gone, and no longer the app's to remove: one of that name put there
+    // since stays.
+    std::fs::write(dir.join("assets/chart.png"), b"y").unwrap();
+    assert!(remove("assets/chart.png").is_err());
+    assert!(dir.join("assets/chart.png").exists());
+    // One kept, now that it is linked, is no longer the app's to remove.
+    let url = "data:image/png;base64,iVBORw0K";
+    let pasted = call(&w, "save_image", json!({ "docPath": doc, "name": "kept.png", "dataUrl": url })).unwrap();
+    call(&w, "keep_assets", json!({ "docPath": doc, "paths": [pasted] })).unwrap();
+    assert!(remove("assets/kept.png").is_err());
+    assert!(dir.join("assets/kept.png").exists());
+    std::fs::remove_dir_all(dir).ok();
+    std::fs::remove_dir_all(outside).ok();
+}
+
+/// The bytes of a request typesetting `math`, beside `doc`, in `font`.
+fn formula_request(math: &str, mode: Mode, doc: Option<&str>, font: Option<&str>) -> Vec<u8> {
+    let formula = Standalone::parse(math, mode).encode();
+    FormulaRequest { context: ResourceContext::new(doc.map(str::to_owned)), font: font.map(str::to_owned), formula }
+        .encode()
 }
 
 #[test]
 fn formulas_are_typeset_as_svg() {
     let (_app, w) = app();
-    let svg = call(&w, "render_math", json!({ "math": "x^2", "display": false })).unwrap();
+    let svg = call_bytes(&w, "render_math", formula_request("x^2", Mode::Inline, None, None)).unwrap();
     assert!(svg.as_str().unwrap().starts_with("<svg"), "{svg}");
     // One with errors is shown as written.
-    assert_eq!(call(&w, "render_math", json!({ "math": "e^-x^2", "display": true })).unwrap(), Value::Null);
+    assert_eq!(
+        call_bytes(&w, "render_math", formula_request("e^-x^2", Mode::Display, None, None)).unwrap(),
+        Value::Null
+    );
+}
+
+/// Only a formula request carrying a formula's frame of this build, whose
+/// spans are in its source, is typeset.
+#[test]
+fn render_math_takes_only_a_valid_request() {
+    let (_app, w) = app();
+    let refused = |r: Result<Value, Value>| r.unwrap_err().to_string();
+    assert!(
+        refused(call(&w, "render_math", json!({ "math": "x", "display": false }))).contains("not a request's bytes")
+    );
+    assert!(refused(call_bytes(&w, "render_math", vec![0; 3])).contains("malformed"));
+    let analysis = rinee_core::rinc::analyze("$x$").encode();
+    let as_formula = FormulaRequest { context: ResourceContext::new(None), font: None, formula: analysis }.encode();
+    assert!(refused(call_bytes(&w, "render_math", as_formula)).contains("not a frame from this build"));
+    let mut formula = Standalone::parse("x^2", Mode::Inline);
+    formula.parsed.formula.lines[0].expr.span = 0..9;
+    let past = FormulaRequest { context: ResourceContext::new(None), font: None, formula: formula.encode() }.encode();
+    assert!(refused(call_bytes(&w, "render_math", past)).contains("FormulaSpan"));
 }
 
 #[test]
@@ -139,8 +217,8 @@ fn a_formulas_text_is_set_in_the_font_beside_the_document() {
     std::fs::write(dir.join("fonts/mono.ttf"), include_bytes!("../../rinpdf/fonts/NotoSansMono-Regular.ttf")).unwrap();
     let doc = dir.join("doc.rin").to_string_lossy().into_owned();
     let svg = |font: Option<&str>| {
-        let args = json!({ "math": "\"if\" x", "display": false, "font": font, "docPath": doc });
-        call(&w, "render_math", args).unwrap().as_str().unwrap().to_owned()
+        let request = formula_request("\"if\" x", Mode::Inline, Some(&doc), font);
+        call_bytes(&w, "render_math", request).unwrap().as_str().unwrap().to_owned()
     };
     let width = |svg: &str| svg.split("width=\"").nth(1).unwrap().split("em").next().unwrap().parse::<f32>().unwrap();
     // Two monospaced letters and an x, wider than in STIX Two Text.
@@ -150,17 +228,50 @@ fn a_formulas_text_is_set_in_the_font_beside_the_document() {
     std::fs::remove_dir_all(dir).ok();
 }
 
+/// The bytes of a request exporting `source`, beside `doc`, to `target`:
+/// revision 7 of session 2.
+fn export_request(source: &str, doc: Option<&str>, target: Target) -> Vec<u8> {
+    Request {
+        version: Version { session: SessionId(2), revision: 7 },
+        context: ResourceContext::new(doc.map(str::to_owned)),
+        target,
+        analysis: rinee_core::rinc::analyze(source).encode(),
+    }
+    .encode()
+}
+
 #[test]
 fn export_pdf_writes_a_file() {
     let (_app, w) = app();
     let dir = temp_dir("pdf");
     let out = dir.join("out.pdf").to_string_lossy().into_owned();
-    let warnings =
-        call(&w, "export_pdf", json!({ "source": "# Title\n\nHello $x$.", "docPath": null, "outPath": out })).unwrap();
-    assert_eq!(warnings, json!([]));
+    let request = export_request("# Title\n\nHello $x$.", None, Target::File(out.clone()));
+    let context = Request::decode(&request).unwrap().context.id();
+    let exported = call_bytes(&w, "export_pdf", request).unwrap();
+    assert_eq!(exported, json!({ "session": 2, "revision": 7, "context": context, "warnings": [] }));
     assert!(std::fs::read(&out).unwrap().starts_with(b"%PDF"));
     let missing = dir.join("no/such/dir/out.pdf").to_string_lossy().into_owned();
-    assert!(call(&w, "export_pdf", json!({ "source": "x", "docPath": null, "outPath": missing })).is_err());
+    assert!(call_bytes(&w, "export_pdf", export_request("x", None, Target::File(missing))).is_err());
+    std::fs::remove_dir_all(dir).ok();
+}
+
+/// Only the bytes of an export request to a file, carrying a frame of
+/// this build that holds Rin's invariants, are exported.
+#[test]
+fn export_pdf_takes_only_a_valid_request() {
+    let (_app, w) = app();
+    let dir = temp_dir("pdf-request");
+    let out = dir.join("out.pdf").to_string_lossy().into_owned();
+    let refused = |r: Result<Value, Value>| r.unwrap_err().to_string();
+    let args = json!({ "source": "x", "docPath": null, "outPath": out });
+    assert!(refused(call(&w, "export_pdf", args)).contains("not a request's bytes"));
+    assert!(refused(call_bytes(&w, "export_pdf", vec![0; 3])).contains("malformed"));
+    let mut corrupt = export_request("x", None, Target::File(out.clone()));
+    *corrupt.last_mut().unwrap() ^= 1;
+    assert!(refused(call_bytes(&w, "export_pdf", corrupt)).contains("not a frame from this build"));
+    let print = export_request("x", None, Target::Print("x".to_owned()));
+    assert!(refused(call_bytes(&w, "export_pdf", print)).contains("not an export to a file"));
+    assert!(!std::path::Path::new(&out).exists(), "no PDF");
     std::fs::remove_dir_all(dir).ok();
 }
 
@@ -169,11 +280,11 @@ fn export_pdf_fails_on_errors_and_reports_warnings() {
     let (_app, w) = app();
     let dir = temp_dir("pdf-diagnostics");
     let out = dir.join("out.pdf").to_string_lossy().into_owned();
-    let export = |source: &str| call(&w, "export_pdf", json!({ "source": source, "docPath": null, "outPath": out }));
+    let export = |source: &str| call_bytes(&w, "export_pdf", export_request(source, None, Target::File(out.clone())));
     let err = export("# T\n\nSee $x + (y$.\n").unwrap_err();
     assert_eq!(err, json!(["Line 3: unclosed `(`"]));
     assert!(!std::path::Path::new(&out).exists(), "no PDF");
-    let warnings = export("See $@(x)$.\n").unwrap();
+    let warnings = export("See $@(x)$.\n").unwrap()["warnings"].clone();
     assert_eq!(warnings.as_array().map(Vec::len), Some(1), "{warnings}");
     assert!(std::fs::read(&out).unwrap().starts_with(b"%PDF"));
     std::fs::remove_dir_all(dir).ok();
@@ -188,7 +299,7 @@ fn export_pdf_draws_the_images_beside_the_document() {
     std::fs::write(dir.join("dot.png"), png).unwrap();
     let doc = dir.join("doc.rin").to_string_lossy().into_owned();
     let out = dir.join("out.pdf").to_string_lossy().into_owned();
-    call(&w, "export_pdf", json!({ "source": "![Dot](dot.png)\n", "docPath": doc, "outPath": out })).unwrap();
+    call_bytes(&w, "export_pdf", export_request("![Dot](dot.png)\n", Some(&doc), Target::File(out.clone()))).unwrap();
     let pdf = String::from_utf8_lossy(&std::fs::read(&out).unwrap()).into_owned();
     assert!(pdf.contains("/Subtype /Image /Width 1 /Height 1"), "the image is drawn");
     std::fs::remove_dir_all(dir).ok();
@@ -202,7 +313,8 @@ fn export_pdf_sets_the_font_beside_the_document_or_fails() {
     std::fs::write(dir.join("fonts/mono.ttf"), include_bytes!("../../rinpdf/fonts/NotoSansMono-Regular.ttf")).unwrap();
     let doc = dir.join("doc.rin").to_string_lossy().into_owned();
     let out = dir.join("out.pdf").to_string_lossy().into_owned();
-    let export = |source: &str| call(&w, "export_pdf", json!({ "source": source, "docPath": doc, "outPath": out }));
+    let export =
+        |source: &str| call_bytes(&w, "export_pdf", export_request(source, Some(&doc), Target::File(out.clone())));
     export("---\nfont: Noto Sans Mono\n---\nHi\n").unwrap();
     let pdf = String::from_utf8_lossy(&std::fs::read(&out).unwrap()).into_owned();
     assert!(pdf.contains("+NotoSansMono-Regular") && !pdf.contains("STIXTwoText-Regular"));

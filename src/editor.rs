@@ -6,12 +6,20 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 
-use rinee_core::ast::{Document, InlineKind};
+use rinee_core::edit;
+use rinee_core::export::FormulaRequest;
 use rinee_core::find::{self, FindOptions};
 use rinee_core::html::{self, RefTarget, Resources, ViewBlock};
-use rinee_core::{Buffer, Color, EditKind, Selection, edit};
+use rinee_core::rinc::Color;
+use rinee_core::rinc::ast::InlineKind;
+use rinee_core::rinc::math::{Mode, Standalone};
+use rinee_core::session::{
+    Anchor, Change, Edit, EditKind, Rejected, Replace, ResourceContext, Selection, Session, SessionId, Snapshot, State,
+    Version,
+};
 use rinee_core::{outline, refs};
 use serde::Serialize;
+use std::sync::Arc;
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
 use web_sys::{
@@ -31,7 +39,7 @@ pub struct Status {
     pub dirty: bool,
     pub path: Option<String>,
     pub find: FindStatus,
-    pub outline: Vec<outline::Entry>,
+    pub outline: Vec<Heading>,
     /// The outline entry of the section the caret is in.
     pub section: Option<usize>,
     /// Labels offered for the reference being typed.
@@ -43,6 +51,20 @@ pub struct Status {
     pub sources: Vec<rinee_core::sources::Listed>,
 }
 
+/// An outline entry. Its places are anchors: they find the heading only in
+/// the text they were taken from.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Heading {
+    pub level: u8,
+    pub title: String,
+    /// The section number, when headings are numbered.
+    pub number: Option<String>,
+    /// Where the heading's line starts.
+    pub start: Anchor,
+    /// Where its text starts (after the `#` marks).
+    pub text_start: Anchor,
+}
+
 /// Labels offered while typing a reference, and where to show them.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CompletionStatus {
@@ -51,12 +73,33 @@ pub struct CompletionStatus {
     pub selected: usize,
 }
 
-/// An open reference completion.
+/// An open completion.
 struct Completion {
-    /// The typed label, which accepting replaces.
+    /// What it was offered for: accepting edits this state, or nothing.
+    state: State,
+    /// The token around the caret, which accepting replaces.
     range: std::ops::Range<usize>,
-    items: Vec<(String, String)>,
+    /// The caret it was offered at.
+    caret: usize,
+    items: Vec<Offer>,
     selected: usize,
+}
+
+/// Something completion may write: as shown, and what accepting writes in
+/// place of the token, the caret `caret` bytes from its start after.
+#[derive(Clone, Debug)]
+struct Offer {
+    label: String,
+    detail: String,
+    insert: String,
+    caret: usize,
+}
+
+impl Offer {
+    /// One of Rinee's own: its label is what it writes.
+    fn plain((label, detail): (String, String)) -> Offer {
+        Offer { caret: label.len(), insert: label.clone(), label, detail }
+    }
 }
 
 /// Where the open search stands: the current match (0-based) of how many.
@@ -71,7 +114,7 @@ struct Search {
     query: String,
     opts: FindOptions,
     /// The buffer revision `matches` were computed at.
-    rev: u64,
+    version: Version,
     matches: Vec<std::ops::Range<usize>>,
     current: Option<usize>,
 }
@@ -100,7 +143,7 @@ pub enum TableOp {
     RowAbove,
     RowBelow,
     DeleteRow,
-    Align(rinee_core::ast::Align),
+    Align(rinee_core::rinc::ast::Align),
 }
 
 /// Formatting commands from the menu or shortcuts.
@@ -117,35 +160,48 @@ pub enum Format {
     Link,
 }
 
-/// A rendered piece is reusable while its kind, text, relation to the
-/// selection and block numbers stay the same.
-/// A piece's kind, text, relation to the selection, block numbers, and the
-/// errors in it (where in the piece, and what they say).
-type PieceKey = (u8, String, Option<(usize, usize)>, Vec<String>, Vec<(usize, usize, String)>);
+/// A rendered piece is reusable while everything it is rendered from is
+/// the same: its kind, text, relation to the selection, block numbers, the
+/// errors in it (where in the piece, and what they say), and its inputs.
+type PieceKey = (u8, String, Option<(usize, usize)>, Vec<String>, Vec<(usize, usize, String)>, Inputs);
+
+/// What a piece is rendered from besides its own text: the data derived
+/// from the whole text that it reads, by generation, and the resources.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+struct Inputs {
+    /// What references, links and formulas anywhere read as.
+    text: u64,
+    /// The footnotes' text, for a piece referring to notes (else 0).
+    notes: u64,
+    /// The citations' reading, for a piece citing or listing (else 0).
+    cites: u64,
+    /// The resource context (its id).
+    context: u64,
+    /// How many resources (formulas, images) have arrived.
+    arrived: u64,
+}
+
+/// A typeset formula: its source, whether displayed, the font the front
+/// matter names, and the resource context that font is found in.
+type MathKey = (String, bool, Option<String>, u64);
+
+/// An image: the resource context, and its address.
+type ImageKey = (u64, String);
 
 pub struct Editor {
     root: HtmlElement,
-    buf: Buffer,
-    doc: Document,
-    parsed_rev: Option<u64>,
+    /// The document: its text, its history and what each revision means.
+    session: Session,
     view: Vec<ViewBlock>,
     elems: Vec<Element>,
-    /// Formulas typeset, by their source and whether they are displayed.
-    math: HashMap<(String, bool), Res>,
-    /// The font family the front matter names, which formulas set their
-    /// text in; `None` for the bundled STIX Two Text.
-    math_font: Option<String>,
-    images: HashMap<String, Res>,
+    /// Formulas typeset.
+    math: HashMap<MathKey, Res>,
+    images: HashMap<ImageKey, Res>,
+    /// The generations of the data rendered pieces read (its `context` is
+    /// set when a piece is keyed).
+    inputs: Inputs,
     /// Rendered pieces by (kind, source text, selection key).
     piece_cache: HashMap<PieceKey, String>,
-    /// Block numbers and what references point to, for showing them.
-    numbering: refs::Numbering,
-    /// The citations and the list, in the citation style.
-    bibliography: rinee_core::cite::Bibliography,
-    /// What is wrong with the document, in source order.
-    diagnostics: Vec<rinee_core::Diagnostic>,
-    /// The names `#anchor` links can use.
-    anchors: std::collections::HashSet<String>,
     /// The section last reported to the status listener.
     section: std::cell::Cell<Option<usize>>,
     /// The selected word count last reported to the status listener.
@@ -155,10 +211,10 @@ pub struct Editor {
     /// folder, for an address being typed: the folder, whether pictures,
     /// and the files once listed. Dropped when no address is.
     nearby: Option<(String, bool, Option<Vec<String>>)>,
-    doc_path: Option<String>,
     saved_text: String,
-    /// The selection when an IME composition started.
-    composing: Option<Selection>,
+    /// The state when an IME composition started: its text is committed,
+    /// once, as a change of that state.
+    composing: Option<State>,
     pointer_down: bool,
     /// The last press was on a widget, and put the caret in its source.
     widget_pressed: bool,
@@ -178,7 +234,8 @@ pub struct Editor {
     killed: String,
     /// The text last dragged from this editor, until the next press: in the
     /// app the window takes the drop, and reports it after the drag ends.
-    dragging: Option<std::ops::Range<usize>>,
+    /// The text being dragged out of this editor: where it starts and ends.
+    dragging: Option<(Anchor, Anchor)>,
     on_status: Option<Rc<dyn Fn(Status)>>,
     search: Option<Search>,
     /// Receives image files pasted into the document.
@@ -202,24 +259,17 @@ impl Editor {
         let ed = Rc::new_cyclic(|me| {
             RefCell::new(Editor {
                 root: root.clone(),
-                buf: Buffer::new(""),
-                doc: Document::default(),
-                parsed_rev: None,
+                session: Session::new(next_session(), String::new()),
                 view: Vec::new(),
                 elems: Vec::new(),
                 math: HashMap::new(),
-                math_font: None,
+                inputs: Inputs::default(),
                 images: HashMap::new(),
                 piece_cache: HashMap::new(),
-                numbering: refs::Numbering::default(),
-                bibliography: Default::default(),
-                diagnostics: Vec::new(),
-                anchors: Default::default(),
                 section: Default::default(),
                 selected_words: Default::default(),
                 completion: None,
                 nearby: None,
-                doc_path: None,
                 saved_text: String::new(),
                 composing: None,
                 pointer_down: false,
@@ -254,14 +304,20 @@ impl Editor {
         }
         let link = |p: &String| format!("![]({})", rinee_core::rin::address(p));
         let text = paths.iter().map(link).collect::<Vec<_>>().join("\n\n");
-        self.parse();
-        edit::insert_block(&mut self.buf, &self.doc, &text);
+        self.apply(edit::insert_block(&self.state(), &text));
         self.after_edit();
+    }
+
+    /// [`go_to`](Self::go_to) `at`, if it is of the current text.
+    pub fn go_to_anchor(&mut self, at: Anchor) {
+        if let Some(pos) = self.state().resolve(at) {
+            self.go_to(pos);
+        }
     }
 
     /// Moves the caret to `pos` and scrolls its block to the top.
     pub fn go_to(&mut self, pos: usize) {
-        self.buf.set_selection(Selection::caret(pos));
+        self.session.set_selection(Selection::caret(pos));
         self.render();
         self.focus();
         let i = self.view.partition_point(|b| b.span.start <= pos).saturating_sub(1);
@@ -275,10 +331,11 @@ impl Editor {
     /// The document's diagnostics, and an error for each image that
     /// couldn't be loaded, in source order.
     fn all_diagnostics(&self) -> Vec<rinee_core::Diagnostic> {
-        let mut out = self.diagnostics.clone();
-        rinee_core::ast::each_inline(&self.doc.blocks, &mut |i| {
+        let st = self.state();
+        let mut out = st.snapshot().diagnostics().to_vec();
+        rinee_core::rinc::ast::each_inline(&st.analysis().document().blocks, &mut |i| {
             if let InlineKind::Image { url, .. } = &i.kind
-                && let Some(Res::Failed(why)) = self.images.get(url)
+                && let Some(Res::Failed(why)) = self.images.get(&(self.session.resources().id(), url.clone()))
             {
                 out.push(rinee_core::Diagnostic::error(i.span.clone(), why.clone()));
             }
@@ -291,20 +348,36 @@ impl Editor {
     /// all after the last) and shows it; returns what is wrong there, with
     /// its line.
     pub fn next_diagnostic(&mut self) -> Option<String> {
-        self.parse();
-        let caret = self.buf.selection().range().start;
+        let caret = self.state().selection().range().start;
         let all = self.all_diagnostics();
         let d = all.iter().find(|d| d.span.start > caret).or(all.first())?.clone();
         self.go_to(d.span.start);
         self.select(d.span.start, d.span.end);
         self.notify();
-        Some(rinee_core::diagnostics::describe(self.buf.text(), &d))
+        Some(rinee_core::diagnostics::describe(self.state().text(), &d))
+    }
+
+    /// This revision, to export or print; or, when it has errors, what
+    /// to say instead, the first of them selected.
+    pub fn exportable(&mut self) -> Result<State, String> {
+        let st = self.state();
+        let errors: Vec<_> = st.snapshot().diagnostics().iter().filter(|d| d.is_error()).collect();
+        let Some(first) = errors.first() else { return Ok(st) };
+        let (span, count) = (first.span.clone(), errors.len());
+        let first = rinee_core::diagnostics::describe(st.text(), first);
+        self.go_to(span.start);
+        self.select(span.start, span.end);
+        self.notify();
+        Err(match count {
+            1 => first,
+            n => format!("{first} (and {} more errors)", n - 1),
+        })
     }
 
     /// Puts the caret at a viewport point (where something was dropped).
     pub fn caret_to_point(&mut self, x: f64, y: f64) {
         if let Some(pos) = self.source_at_point(x, y) {
-            self.buf.set_selection(Selection::caret(pos));
+            self.session.set_selection(Selection::caret(pos));
         }
     }
 
@@ -315,16 +388,18 @@ impl Editor {
 
     /// Replaces the document (new file or opened file).
     pub fn load(&mut self, text: &str, path: Option<String>) {
-        self.buf = Buffer::new(text);
-        // A new buffer restarts its revision count: the parse is stale.
-        self.parsed_rev = None;
+        // A new session: its revisions start again, under a new id. The
+        // same file's resources are still found where they were.
+        let old = self.state().snapshot().clone();
+        let resources = self.session.resources().clone();
+        self.session = Session::new(next_session(), text.to_owned());
+        self.published(&old, &self.state().snapshot().clone());
         self.saved_text = text.to_owned();
-        if self.doc_path != path {
-            self.images.clear();
-            self.piece_cache.clear();
-            self.forget_math_in_font();
+        if resources.path() == path.as_deref() {
+            self.session.set_resources(resources);
+        } else {
+            self.moved(path);
         }
-        self.doc_path = path;
         self.render();
         self.root.set_scroll_top(0);
         if let Some(p) = self.root.parent_element() {
@@ -336,51 +411,64 @@ impl Editor {
 
     /// Replaces the whole text as one undoable edit.
     pub fn replace_text(&mut self, text: &str) {
-        let len = self.buf.text().len();
-        self.buf.replace(0..len, text, EditKind::Other);
-        self.buf.break_undo_group();
+        let st = self.state();
+        self.apply(edit::replace(&st, 0..st.text().len(), text));
+        self.session.break_undo_group();
         self.after_edit();
     }
 
-    pub fn text(&self) -> &str {
-        self.buf.text()
+    pub fn text(&self) -> String {
+        self.state().text().to_owned()
     }
 
     pub fn path(&self) -> Option<&str> {
-        self.doc_path.as_deref()
+        self.session.resources().path()
+    }
+
+    /// Where the document's resources are found now.
+    pub fn resources(&self) -> ResourceContext {
+        self.session.resources().clone()
+    }
+
+    /// The document is now the file at `path`: its resources are found
+    /// beside it, in a new context, and what was made from the old one is
+    /// let go.
+    fn moved(&mut self, path: Option<String>) {
+        self.session.set_resources(ResourceContext::new(path));
+        let id = self.session.resources().id();
+        self.images.retain(|k, _| k.0 == id);
+        self.math.retain(|k, _| k.3 == id);
     }
 
     pub fn is_dirty(&self) -> bool {
-        self.buf.text() != self.saved_text
+        self.state().text() != self.saved_text
     }
 
     /// Records that `text` (a snapshot of the buffer) was saved to `path`.
     pub fn mark_saved(&mut self, text: String, path: String) {
-        if self.doc_path.as_deref() != Some(&path) {
-            self.images.clear();
-            self.piece_cache.clear();
-            self.forget_math_in_font();
+        if self.path() != Some(&path) {
+            self.moved(Some(path));
         }
         self.saved_text = text;
-        self.doc_path = Some(path);
         self.render();
         self.notify();
     }
 
     /// The document's file now has `path`: unsaved changes stay unsaved.
     pub fn renamed(&mut self, path: String) {
-        self.doc_path = Some(path);
+        self.moved(Some(path));
+        self.render();
         self.notify();
     }
 
     pub fn selection_range(&self) -> (usize, usize) {
-        let s = self.buf.selection();
+        let s = self.state().selection();
         (s.anchor, s.head)
     }
 
     /// Selects a source range and shows it.
     pub fn select(&mut self, anchor: usize, head: usize) {
-        self.buf.set_selection(Selection::new(anchor, head));
+        self.session.set_selection(Selection::new(anchor, head));
         self.render();
         self.apply_selection();
     }
@@ -391,71 +479,74 @@ impl Editor {
     }
 
     pub fn undo(&mut self) {
-        if self.buf.undo() {
+        if let Some(c) = self.session.undo() {
+            self.published(&c.old, &c.new);
             self.after_edit();
         }
     }
 
     pub fn redo(&mut self) {
-        if self.buf.redo() {
+        if let Some(c) = self.session.redo() {
+            self.published(&c.old, &c.new);
             self.after_edit();
         }
     }
 
     pub fn format(&mut self, f: Format) {
         self.sync_selection();
-        match f {
-            Format::Bold => edit::toggle_wrap(&mut self.buf, "**", "**"),
-            Format::Italic => edit::toggle_wrap(&mut self.buf, "*", "*"),
-            Format::Strike => edit::toggle_wrap(&mut self.buf, "~~", "~~"),
-            Format::Highlight => edit::toggle_wrap(&mut self.buf, "==", "=="),
-            Format::Subscript => edit::toggle_wrap(&mut self.buf, "~", "~"),
-            Format::Superscript => edit::toggle_wrap(&mut self.buf, "^", "^"),
-            Format::Code => edit::toggle_wrap(&mut self.buf, "`", "`"),
-            Format::Math => edit::toggle_wrap(&mut self.buf, "$", "$"),
-            Format::Link => edit::link(&mut self.buf),
-        }
+        let st = self.state();
+        let e = match f {
+            Format::Bold => edit::toggle_wrap(&st, "**", "**"),
+            Format::Italic => edit::toggle_wrap(&st, "*", "*"),
+            Format::Strike => edit::toggle_wrap(&st, "~~", "~~"),
+            Format::Highlight => edit::toggle_wrap(&st, "==", "=="),
+            Format::Subscript => edit::toggle_wrap(&st, "~", "~"),
+            Format::Superscript => edit::toggle_wrap(&st, "^", "^"),
+            Format::Code => edit::toggle_wrap(&st, "`", "`"),
+            Format::Math => edit::toggle_wrap(&st, "$", "$"),
+            Format::Link => edit::link(&st),
+        };
+        self.apply(e);
         self.after_edit();
     }
 
     pub fn color(&mut self, color: Color, background: bool) {
         self.sync_selection();
-        edit::color(&mut self.buf, color, background);
+        self.apply(edit::color(&self.state(), color, background));
         self.after_edit();
     }
 
     pub fn heading(&mut self, level: u8) {
         self.sync_selection();
-        edit::set_heading(&mut self.buf, level);
+        self.apply(edit::set_heading(&self.state(), level));
         self.after_edit();
     }
 
     /// Increase (`up`) or Decrease Heading Level.
     pub fn shift_heading(&mut self, up: bool) {
         self.sync_selection();
-        edit::shift_heading(&mut self.buf, up);
+        self.apply_some(edit::shift_heading(&self.state(), up));
         self.after_edit();
     }
 
     /// Takes the styling off the selection, or the text at the caret.
     pub fn clear_formatting(&mut self) {
         self.sync_selection();
-        self.parse();
-        edit::clear_formatting(&mut self.buf, &self.doc);
+        self.apply(edit::clear_formatting(&self.state()));
         self.after_edit();
     }
 
     /// Selects the caret's line, or adds the next one to whole lines.
     pub fn select_line(&mut self) {
         self.sync_selection();
-        let r = edit::line_range(self.buf.text(), self.buf.selection());
+        let r = edit::line_range(self.state().text(), self.state().selection());
         self.select(r.start, r.end);
     }
 
     /// Selects the word at the caret.
     pub fn select_word(&mut self) {
         self.sync_selection();
-        if let Some(r) = edit::word_range(self.buf.text(), self.buf.selection().head) {
+        if let Some(r) = edit::word_range(self.state().text(), self.state().selection().head) {
             self.select(r.start, r.end);
         }
     }
@@ -463,14 +554,13 @@ impl Editor {
     /// Toggles `marker` on the lines the selection touches.
     pub fn line_marker(&mut self, marker: edit::LineMarker) {
         self.sync_selection();
-        edit::toggle_line_marker(&mut self.buf, marker);
+        self.apply(edit::toggle_line_marker(&self.state(), marker));
         self.after_edit();
     }
 
     /// Where the source `id` is declared.
     fn source_span(&mut self, id: &str) -> Option<std::ops::Range<usize>> {
-        self.parse();
-        let listed = rinee_core::sources::listed(self.buf.text(), &self.doc, &[]);
+        let listed = rinee_core::sources::listed(self.state().analysis(), &[]);
         listed.into_iter().find(|s| s.id == id).map(|s| s.span)
     }
 
@@ -486,11 +576,10 @@ impl Editor {
                 None => return false,
             },
             None => {
-                self.parse();
-                rinee_core::sources::insertion(self.buf.text(), &self.doc, declaration)
+                rinee_core::sources::insertion(self.state().text(), self.state().analysis().document(), declaration)
             }
         };
-        rinee_core::sources::apply(&mut self.buf, edit);
+        self.apply_some(rinee_core::sources::apply(&self.state(), edit));
         self.render();
         self.notify();
         true
@@ -500,8 +589,8 @@ impl Editor {
     pub fn remove_source(&mut self, id: &str) {
         self.sync_selection();
         let Some(span) = self.source_span(id) else { return };
-        let range = rinee_core::sources::removal(self.buf.text(), span);
-        rinee_core::sources::apply(&mut self.buf, (range, String::new()));
+        let range = rinee_core::sources::removal(self.state().text(), span);
+        self.apply_some(rinee_core::sources::apply(&self.state(), (range, String::new())));
         self.render();
         self.notify();
     }
@@ -518,8 +607,7 @@ impl Editor {
     pub fn insert_template(&mut self, name: &str) {
         let Some((text, sel)) = rinee_core::templates::template(name) else { return };
         self.sync_selection();
-        self.parse();
-        edit::insert_block_selecting(&mut self.buf, &self.doc, &text, sel);
+        self.apply(edit::insert_block_selecting(&self.state(), &text, sel));
         self.after_edit();
         self.focus();
     }
@@ -537,8 +625,7 @@ impl Editor {
     /// Adds front matter dated `date`, or goes to the document's own.
     pub fn document_info(&mut self, date: &str) {
         self.sync_selection();
-        self.parse();
-        edit::document_info(&mut self.buf, &self.doc, date);
+        self.apply(edit::document_info(&self.state(), date));
         self.after_edit();
         self.focus();
     }
@@ -546,7 +633,7 @@ impl Editor {
     /// Moves the lines holding the selection up or down one line.
     pub fn move_lines(&mut self, up: bool) {
         self.sync_selection();
-        if edit::move_lines(&mut self.buf, up) {
+        if self.apply_some(edit::move_lines(&self.state(), up)) {
             self.after_edit();
         }
         self.focus();
@@ -555,8 +642,7 @@ impl Editor {
     /// Moves the caret's section past the one before (`up`) or after it.
     pub fn move_section(&mut self, up: bool) -> bool {
         self.sync_selection();
-        self.parse();
-        let moved = edit::move_section(&mut self.buf, &self.doc, up);
+        let moved = self.apply_some(edit::move_section(&self.state(), up));
         if moved {
             self.after_edit();
         }
@@ -566,10 +652,16 @@ impl Editor {
 
     /// Moves the section headed at `from` to before the heading at `to`, or
     /// to the end (`None`).
-    pub fn move_section_to(&mut self, from: usize, to: Option<usize>) {
-        self.parse();
-        let to = to.unwrap_or(self.buf.text().len());
-        if edit::move_section_to(&mut self.buf, &self.doc, from, to) {
+    /// Moves the section whose heading starts at `from` to before the
+    /// heading at `to`, or to the end; nothing if either is of an older text.
+    pub fn move_section_to(&mut self, from: Anchor, to: Option<Anchor>) {
+        let st = self.state();
+        let to = match to {
+            Some(to) => st.resolve(to),
+            None => Some(st.text().len()),
+        };
+        let (Some(from), Some(to)) = (st.resolve(from), to) else { return };
+        if self.apply_some(edit::move_section_to(&st, from, to)) {
             self.after_edit();
             self.focus();
         }
@@ -578,7 +670,7 @@ impl Editor {
     /// Adds a footnote at the caret and moves to its definition.
     pub fn insert_footnote(&mut self) {
         self.sync_selection();
-        edit::insert_footnote(&mut self.buf);
+        self.apply(edit::insert_footnote(&self.state()));
         self.after_edit();
         self.focus();
     }
@@ -589,16 +681,16 @@ impl Editor {
     /// when there is no table, or nothing it can take away.
     pub fn table_edit(&mut self, op: TableOp) -> bool {
         self.sync_selection();
-        self.parse();
         let done = match op {
-            TableOp::ColumnBefore => edit::insert_column(&mut self.buf, &self.doc, true),
-            TableOp::ColumnAfter => edit::insert_column(&mut self.buf, &self.doc, false),
-            TableOp::DeleteColumn => edit::delete_column(&mut self.buf, &self.doc),
-            TableOp::RowAbove => edit::insert_row(&mut self.buf, &self.doc, true),
-            TableOp::RowBelow => edit::insert_row(&mut self.buf, &self.doc, false),
-            TableOp::DeleteRow => edit::delete_row(&mut self.buf, &self.doc),
-            TableOp::Align(a) => edit::align_column(&mut self.buf, &self.doc, a),
+            TableOp::ColumnBefore => edit::insert_column(&self.state(), true),
+            TableOp::ColumnAfter => edit::insert_column(&self.state(), false),
+            TableOp::DeleteColumn => edit::delete_column(&self.state()),
+            TableOp::RowAbove => edit::insert_row(&self.state(), true),
+            TableOp::RowBelow => edit::insert_row(&self.state(), false),
+            TableOp::DeleteRow => edit::delete_row(&self.state()),
+            TableOp::Align(a) => edit::align_column(&self.state(), a),
         };
+        let done = self.apply_some(done);
         if done {
             self.after_edit();
         }
@@ -608,12 +700,8 @@ impl Editor {
 
     pub fn format_table(&mut self) -> bool {
         self.sync_selection();
-        self.parse();
-        let rev = self.buf.revision();
-        if !edit::format_table(&mut self.buf, &self.doc) {
-            return false;
-        }
-        if self.buf.revision() != rev {
+        let Some(e) = edit::format_table(&self.state()) else { return false };
+        if self.apply(e) {
             self.after_edit();
         }
         true
@@ -623,17 +711,17 @@ impl Editor {
 
     /// Starts or updates a search and selects the match nearest the caret.
     pub fn find(&mut self, query: &str, opts: FindOptions) {
-        let from = self.buf.selection().range().start;
-        let matches = find::find_all(self.buf.text(), query, opts);
+        let from = self.state().selection().range().start;
+        let matches = find::find_all(self.state().text(), query, opts);
         let current = find::nearest(&matches, from, false);
-        self.search = Some(Search { query: query.to_owned(), opts, rev: self.buf.revision(), matches, current });
+        self.search = Some(Search { query: query.to_owned(), opts, version: self.state().version(), matches, current });
         self.show_match();
     }
 
     /// Selects the next (or previous) match, wrapping around.
     pub fn find_step(&mut self, backwards: bool) {
         self.update_matches();
-        let sel = self.buf.selection().range();
+        let sel = self.state().selection().range();
         let Some(s) = &mut self.search else { return };
         s.current = find::nearest(&s.matches, if backwards { sel.start } else { sel.end }, backwards);
         self.show_match();
@@ -643,15 +731,15 @@ impl Editor {
     /// selection is not on a match, only selects the next one.
     pub fn replace_match(&mut self, replacement: &str) {
         self.update_matches();
-        let sel = self.buf.selection().range();
+        let sel = self.state().selection().range();
         let Some(s) = &self.search else { return };
         let Some(range) = s.current.map(|i| s.matches[i].clone()) else { return };
         if range != sel {
             return self.find_step(false);
         }
-        let replacement = find::expand(self.buf.text(), range.clone(), &s.query, replacement, s.opts);
-        self.buf.replace(range.clone(), &replacement, EditKind::Other);
-        self.buf.break_undo_group();
+        let replacement = find::expand(self.state().text(), range.clone(), &s.query, replacement, s.opts);
+        self.apply(edit::replace(&self.state(), range.clone(), &replacement));
+        self.session.break_undo_group();
         self.update_matches();
         if let Some(s) = &mut self.search {
             s.current = find::nearest(&s.matches, range.start + replacement.len(), false);
@@ -662,7 +750,8 @@ impl Editor {
     /// Replaces every match; returns how many.
     pub fn replace_all(&mut self, replacement: &str) -> usize {
         let Some(s) = &self.search else { return 0 };
-        let n = find::replace_all(&mut self.buf, &s.query.clone(), replacement, s.opts);
+        let Some((e, n)) = find::replace_all(&self.state(), &s.query.clone(), replacement, s.opts) else { return 0 };
+        self.apply(e);
         self.update_matches();
         self.render();
         self.notify();
@@ -679,13 +768,13 @@ impl Editor {
 
     /// Recomputes the matches after the text changed.
     fn update_matches(&mut self) {
-        let rev = self.buf.revision();
-        let from = self.buf.selection().range().start;
+        let st = self.state();
+        let (version, from) = (st.version(), st.selection().range().start);
         let Some(s) = &mut self.search else { return };
-        if s.rev != rev {
-            s.matches = find::find_all(self.buf.text(), &s.query, s.opts);
+        if s.version != version {
+            s.matches = find::find_all(st.text(), &s.query, s.opts);
             s.current = find::nearest(&s.matches, from, false);
-            s.rev = rev;
+            s.version = version;
         }
     }
 
@@ -693,7 +782,7 @@ impl Editor {
     /// bar) and scrolls it into view.
     fn show_match(&mut self) {
         if let Some(range) = self.search.as_ref().and_then(|s| Some(s.matches[s.current?].clone())) {
-            self.buf.set_selection(Selection::new(range.start, range.end));
+            self.session.set_selection(Selection::new(range.start, range.end));
         }
         self.render();
         if let Some(range) = self.search.as_ref().and_then(|s| self.dom_range(s.matches[s.current?].clone())) {
@@ -735,54 +824,65 @@ impl Editor {
 
     /// The outline entry of the section the caret is in.
     fn section(&self, outline: &[outline::Entry]) -> Option<usize> {
-        outline::current(outline, self.buf.selection().head)
+        outline::current(outline, self.state().selection().head)
     }
 
     /// Words a reader sees in the selection, its markup left out.
     fn selected_word_count(&self) -> usize {
-        let range = self.buf.selection().range();
+        let range = self.state().selection().range();
         if range.is_empty() {
             return 0;
         }
-        let part = rinee_core::parse(&self.buf.text()[range]);
-        rinee_core::ast::word_count(&rinee_core::ast::readable_text(&part))
+        let part = rinee_core::rinc::analyze(&self.state().text()[range]);
+        rinee_core::readable::word_count(&rinee_core::readable::text(part.document()))
     }
 
     /// Tells the listener when the caret moved into another section or the
     /// selection's word count changed.
     fn notify_selection(&mut self) {
-        self.parse();
-        let outline = outline::outline(&self.doc, &self.numbering);
+        let outline = self.state().snapshot().presentation().outline.clone();
         if self.section(&outline) != self.section.get() || self.selected_word_count() != self.selected_words.get() {
             self.notify();
         }
     }
 
     fn notify(&self) {
+        let st = self.state();
         if let Some(f) = &self.on_status {
             // As a reader counts them: without the markup.
-            let text = rinee_core::ast::readable_text(&self.doc);
-            let outline = outline::outline(&self.doc, &self.numbering);
+            let text = rinee_core::readable::text(st.analysis().document());
+            let outline = st.snapshot().presentation().outline.clone();
             let section = self.section(&outline);
             self.section.set(section);
             let selected_words = self.selected_word_count();
             self.selected_words.set(selected_words);
-            let completion =
-                self.completion.as_ref().map(|c| CompletionStatus { items: c.items.clone(), selected: c.selected });
+            let completion = self.completion.as_ref().map(|c| CompletionStatus {
+                items: c.items.iter().map(|o| (o.label.clone(), o.detail.clone())).collect(),
+                selected: c.selected,
+            });
             let diagnostics = self.all_diagnostics();
             let errors = diagnostics.iter().filter(|d| d.is_error()).count();
             f(Status {
-                sources: rinee_core::sources::listed(self.buf.text(), &self.doc, &self.diagnostics),
+                sources: rinee_core::sources::listed(st.analysis(), st.snapshot().diagnostics()),
                 errors,
                 warnings: diagnostics.len() - errors,
                 completion,
                 selected_words,
-                outline,
+                outline: outline
+                    .iter()
+                    .map(|e| Heading {
+                        level: e.level,
+                        title: e.title.clone(),
+                        number: e.number.clone(),
+                        start: st.anchor(e.start),
+                        text_start: st.anchor(e.text_start),
+                    })
+                    .collect(),
                 section,
-                words: rinee_core::ast::word_count(&text),
+                words: rinee_core::readable::word_count(&text),
                 chars: text.chars().filter(|&c| c != '\n').count(),
                 dirty: self.is_dirty(),
-                path: self.doc_path.clone(),
+                path: self.path().map(str::to_owned),
                 find: self
                     .search
                     .as_ref()
@@ -793,71 +893,82 @@ impl Editor {
 
     // ---- rendering ----
 
-    fn parse(&mut self) {
-        if self.parsed_rev != Some(self.buf.revision()) {
-            self.doc = rinee_core::parse(self.buf.text());
-            self.parsed_rev = Some(self.buf.revision());
-            self.diagnostics = rinee_core::diagnostics::check(&self.doc);
-            let numbering = refs::numbering(&self.doc);
-            // What references read as may have changed anywhere. (Block
-            // numbers are part of each piece's cache key.)
-            let (new, old) = (&numbering.footnotes, &self.numbering.footnotes);
-            let renumbered = new.len() != old.len() || new.iter().any(|(k, v)| old.get(k).map(|o| o.0) != Some(v.0));
-            if numbering.targets != self.numbering.targets || renumbered {
-                self.piece_cache.clear();
-            } else if numbering.footnotes != self.numbering.footnotes {
-                // Only a note's text changed: redraw what refers to notes.
-                self.piece_cache.retain(|k, _| !k.1.contains("[^"));
-            }
-            self.numbering = numbering;
-            // A citation added or removed renumbers others anywhere.
-            let bibliography = rinee_core::cite::bibliography(&self.doc);
-            if bibliography.reading() != self.bibliography.reading() {
-                self.piece_cache.retain(|k, _| !k.1.contains("@cite(") && !k.1.contains("@references("));
-            }
-            self.bibliography = bibliography;
-            let anchors = outline::anchors(&self.doc);
-            // A heading renamed anywhere changes which links reach one.
-            if anchors != self.anchors {
-                self.piece_cache.clear();
-                self.anchors = anchors;
-            }
-            let font = rinee_core::pdf::text_font(&self.doc).map(str::to_owned);
-            if font != self.math_font {
-                self.math_font = font;
-                self.math.clear();
-                self.piece_cache.clear();
+    /// The current snapshot and selection.
+    pub fn state(&self) -> State {
+        self.session.state()
+    }
+
+    /// Commits what an operation made; whether the text changed.
+    fn apply(&mut self, e: Edit) -> bool {
+        match self.session.commit(e.change, e.kind) {
+            Ok(c) => self.published(&c.old, &c.new),
+            Err(why) => {
+                // An operation's edit is made from the current state: a
+                // rejection is a bug, and nothing changed.
+                web_sys::console::error_1(&format!("edit not applied: {why:?}").into());
+                false
             }
         }
     }
 
-    /// Drops the formulas set in a font of the document's own, which is
-    /// found beside it, when it moves.
-    fn forget_math_in_font(&mut self) {
-        if self.math_font.is_some() {
-            self.math.clear();
+    /// [`apply`](Self::apply)s `e`, if there is one; whether there was.
+    fn apply_some(&mut self, e: Option<Edit>) -> bool {
+        e.map(|e| self.apply(e)).is_some()
+    }
+
+    /// After `new` replaced `old`: drops the rendered pieces and formulas
+    /// the change made stale. Whether the text changed.
+    fn published(&mut self, old: &Arc<Snapshot>, new: &Arc<Snapshot>) -> bool {
+        if Arc::ptr_eq(old, new) {
+            return false;
         }
+        let (was, is) = (&old.presentation().numbering, &new.presentation().numbering);
+        // What references read as may have changed anywhere. (Block
+        // numbers are part of each piece's cache key.)
+        let (n, o) = (&is.footnotes, &was.footnotes);
+        let renumbered = n.len() != o.len() || n.iter().any(|(k, v)| o.get(k).map(|o| o.0) != Some(v.0));
+        // A heading renamed anywhere changes which links reach one, and
+        // formulas are set in the font the front matter names.
+        if is.targets != was.targets
+            || renumbered
+            || outline::anchor_names(new.analysis()) != outline::anchor_names(old.analysis())
+            || math_font(new) != math_font(old)
+        {
+            self.inputs.text += 1;
+        } else if is.footnotes != was.footnotes {
+            // Only a note's text changed: what refers to notes.
+            self.inputs.notes += 1;
+        }
+        // A citation added or removed renumbers others anywhere.
+        if new.presentation().bibliography.reading() != old.presentation().bibliography.reading() {
+            self.inputs.cites += 1;
+        }
+        true
     }
 
     /// Re-renders the view; returns whether DOM nodes were replaced (which
     /// invalidates the DOM selection).
     fn render(&mut self) -> bool {
-        self.parse();
+        let st = self.state();
+        let presentation = st.snapshot().presentation();
         let errors: Vec<rinee_core::Diagnostic> =
             self.all_diagnostics().into_iter().filter(rinee_core::Diagnostic::is_error).collect();
+        let context = self.session.resources().id();
         let lookup = Lookup {
             errors: &errors,
             math: &self.math,
+            math_font: math_font(st.snapshot()),
+            context,
             images: &self.images,
-            numbering: &self.numbering,
-            bibliography: &self.bibliography,
+            numbering: &presentation.numbering,
+            bibliography: &presentation.bibliography,
             missing_math: Default::default(),
             missing_images: Default::default(),
-            anchors: &self.anchors,
+            semantics: st.analysis().semantics(),
         };
-        let text = self.buf.text();
-        let sel = self.buf.selection().range();
-        let pieces = html::layout(text, &self.doc);
+        let text = st.text();
+        let sel = st.selection().range();
+        let pieces = html::layout(text, st.analysis().document());
         // A piece renders the same as long as its text and its relation to
         // the selection are the same: reuse those, render the rest.
         let mut cache = HashMap::with_capacity(pieces.len());
@@ -869,7 +980,7 @@ impl Editor {
                 html::PieceKind::Blank => 2,
             };
             let numbers: Vec<String> =
-                self.numbering.blocks.range(piece.span.clone()).map(|(_, n)| n.clone()).collect();
+                presentation.numbering.blocks.range(piece.span.clone()).map(|(_, n)| n.clone()).collect();
             // The errors are sorted by where they start.
             let first = errors.partition_point(|d| d.span.start < piece.span.start);
             let errors_in = errors[first..]
@@ -878,10 +989,17 @@ impl Editor {
                 .filter(|d| d.span.end <= piece.span.end)
                 .map(|d| (d.span.start - piece.span.start, d.span.end - piece.span.start, d.to_string()))
                 .collect();
-            let key = (kind, text[piece.span.clone()].to_owned(), html::selection_key(piece, &sel), numbers, errors_in);
+            let source = &text[piece.span.clone()];
+            let inputs = Inputs {
+                notes: if source.contains("[^") { self.inputs.notes } else { 0 },
+                cites: if source.contains("@cite(") || source.contains("@references(") { self.inputs.cites } else { 0 },
+                context,
+                ..self.inputs
+            };
+            let key = (kind, source.to_owned(), html::selection_key(piece, &sel), numbers, errors_in, inputs);
             let html = match self.piece_cache.remove(&key) {
                 Some(h) => h,
-                None => html::render_piece(text, &self.doc, piece, sel.clone(), &lookup),
+                None => html::render_piece(text, st.analysis().document(), piece, sel.clone(), &lookup),
             };
             cache.insert(key, html.clone());
             new_view.push(ViewBlock { span: piece.span.clone(), html });
@@ -890,6 +1008,18 @@ impl Editor {
         let missing_math = lookup.missing_math.into_inner();
         let missing_images = lookup.missing_images.into_inner();
 
+        let changed = self.patch_view(new_view);
+        // An empty document shows a placeholder.
+        let _ = self.root.toggle_attribute_with_force("data-empty", st.text().is_empty());
+        self.fetch(missing_math, missing_images);
+        self.paint_search();
+        changed
+    }
+
+    /// Shows `new_view` in place of the view shown, leaving in the DOM the
+    /// blocks the two share at their start and end; returns whether DOM
+    /// nodes were replaced.
+    fn patch_view(&mut self, new_view: Vec<ViewBlock>) -> bool {
         let old = &self.view;
         let mut prefix = 0;
         while prefix < old.len() && prefix < new_view.len() && old[prefix].html == new_view[prefix].html {
@@ -937,17 +1067,15 @@ impl Editor {
             self.elems.splice(prefix..prefix, created);
             replaced = true;
         }
-        let changed = replaced;
         self.view = new_view;
-        // An empty document shows a placeholder.
-        let _ = self.root.toggle_attribute_with_force("data-empty", self.buf.text().is_empty());
-        self.fetch(missing_math, missing_images);
-        self.paint_search();
-        changed
+        replaced
     }
 
-    /// Requests the formulas and images the view is waiting for.
-    fn fetch(&mut self, math: Vec<(String, bool)>, images: Vec<String>) {
+    /// Requests the formulas and images the view is waiting for. Each
+    /// result is kept under its own key, and only if its context is still
+    /// the document's: one found beside where the document no longer is
+    /// is let go.
+    fn fetch(&mut self, math: Vec<(MathKey, Standalone)>, images: Vec<ImageKey>) {
         if !tauri::available() {
             return;
         }
@@ -955,29 +1083,20 @@ impl Editor {
             // Mostly formulas typed on the way to the ones shown now.
             self.math.retain(|_, r| matches!(r, Res::Pending));
         }
-        for key in math {
+        let path = self.path().map(str::to_owned);
+        for (key, formula) in math {
             if self.math.contains_key(&key) {
                 continue;
             }
             self.math.insert(key.clone(), Res::Pending);
             let me = self.me.clone();
-            let (font, doc_path) = (self.math_font.clone(), self.doc_path.clone());
+            let request =
+                FormulaRequest { context: self.resources(), font: key.2.clone(), formula: formula.encode() }.encode();
             wasm_bindgen_futures::spawn_local(async move {
-                #[derive(Serialize)]
-                #[serde(rename_all = "camelCase")]
-                struct Args<'a> {
-                    math: &'a str,
-                    display: bool,
-                    font: Option<&'a str>,
-                    doc_path: Option<&'a str>,
-                }
-                let args = Args { math: &key.0, display: key.1, font: font.as_deref(), doc_path: doc_path.as_deref() };
-                let r: Result<Option<String>, String> = tauri::invoke("render_math", &args).await;
+                let r: Result<Option<String>, String> = tauri::invoke_bytes("render_math", &request).await;
                 if let Some(ed) = me.upgrade() {
                     let mut ed = ed.borrow_mut();
-                    // Set in a font the document no longer names, or found
-                    // beside where it no longer is.
-                    if ed.math_font != font || (font.is_some() && ed.doc_path != doc_path) {
+                    if key.3 != ed.session.resources().id() {
                         return;
                     }
                     // One the PDF sets as written shows as its source.
@@ -990,13 +1109,13 @@ impl Editor {
                 }
             });
         }
-        for url in images {
-            if self.images.contains_key(&url) {
+        for key in images {
+            if self.images.contains_key(&key) {
                 continue;
             }
-            self.images.insert(url.clone(), Res::Pending);
+            self.images.insert(key.clone(), Res::Pending);
             let me = self.me.clone();
-            let doc_path = self.doc_path.clone();
+            let doc_path = path.clone();
             wasm_bindgen_futures::spawn_local(async move {
                 #[derive(Serialize)]
                 #[serde(rename_all = "camelCase")]
@@ -1005,11 +1124,14 @@ impl Editor {
                     url: &'a str,
                 }
                 let r: Result<String, String> =
-                    tauri::invoke("image_src", &Args { doc_path: doc_path.as_deref(), url: &url }).await;
+                    tauri::invoke("image_src", &Args { doc_path: doc_path.as_deref(), url: &key.1 }).await;
                 if let Some(ed) = me.upgrade() {
                     let mut ed = ed.borrow_mut();
+                    if key.0 != ed.session.resources().id() {
+                        return;
+                    }
                     let failed = r.is_err();
-                    ed.images.insert(url, r.map_or_else(Res::Failed, Res::Ready));
+                    ed.images.insert(key, r.map_or_else(Res::Failed, Res::Ready));
                     ed.refresh();
                     if failed {
                         // One more error to count.
@@ -1022,8 +1144,8 @@ impl Editor {
 
     /// Re-renders after a resource arrived, keeping the caret.
     fn refresh(&mut self) {
-        // Pieces showing the resource were cached without it.
-        self.piece_cache.clear();
+        // Pieces showing the resource were rendered without it.
+        self.inputs.arrived += 1;
         if self.composing.is_some() {
             return;
         }
@@ -1055,7 +1177,7 @@ impl Editor {
         };
         // Next to hidden syntax, one DOM position stands for several source
         // positions: keep the one on the side the caret came from.
-        let prev = self.buf.selection();
+        let prev = self.state().selection();
         let resolve = |node: &Node, pos: usize, prev: usize| {
             let (lo, hi) = map.hidden_extent(node, pos);
             if prev >= hi {
@@ -1073,7 +1195,8 @@ impl Editor {
         // either end too: Select All starts after a hidden "## " and ends
         // before a hidden "**". Blank lines beyond count as nothing.
         if !sel.is_collapsed() {
-            let text = self.buf.text();
+            let st = self.state();
+            let text = st.text();
             let ((s_node, s_pos), (e_node, e_pos)) = if ra <= rh { ((&an, a), (&fo, h)) } else { ((&fo, h), (&an, a)) };
             let lo = map.hidden_extent(s_node, s_pos).0;
             let hi = map.hidden_extent(e_node, e_pos).1;
@@ -1082,7 +1205,7 @@ impl Editor {
             }
         }
         self.selection_resolved = (ra, rh) != (a, h);
-        self.buf.set_selection(Selection::new(ra, rh));
+        self.session.set_selection(Selection::new(ra, rh));
         self.dom_selection.replace(dom_selection());
         true
     }
@@ -1111,7 +1234,7 @@ impl Editor {
 
     /// Puts the DOM selection where the buffer selection is.
     fn apply_selection(&self) {
-        let sel = self.buf.selection();
+        let sel = self.state().selection();
         let (Some(a), Some(h)) = (self.dom_point(sel.anchor), self.dom_point(sel.head)) else { return };
         if let Some(s) = web_sys::window().unwrap().get_selection().ok().flatten() {
             let _ = s.set_base_and_extent(&a.0, a.1, &h.0, h.1);
@@ -1130,61 +1253,78 @@ impl Editor {
     /// Offers labels when the caret ends a reference being typed, headings
     /// when it ends a `#` link, and emoji when it ends a `:shortcode`.
     fn update_completion(&mut self) {
-        let sel = self.buf.selection();
-        self.parse();
+        let st = self.state();
+        let sel = st.selection();
         // A link's path being typed: list the documents nearby, once.
-        let typed = sel.is_empty().then(|| edit::path_prefix(self.buf.text(), &self.doc, sel.head)).flatten();
-        let dir = self.doc_path.as_deref().and_then(|p| p.rsplit_once(['/', '\\'])).map(|(d, _)| d.to_owned());
+        let typed = sel.is_empty().then(|| edit::path_prefix(st.text(), st.analysis().document(), sel.head)).flatten();
+        let dir = self.path().and_then(|p| p.rsplit_once(['/', '\\'])).map(|(d, _)| d.to_owned());
         match (dir, typed) {
             (Some(dir), Some((_, images))) => self.fetch_nearby(dir, images),
             _ => self.nearby = None,
         }
-        let text = self.buf.text();
-        let found = sel.is_empty().then(|| {
-            let reference = edit::reference_prefix(text, &self.doc, sel.head).map(|r| {
-                let items = refs::suggestions(&self.numbering.targets, &text[r.clone()]);
-                (r, items)
-            });
-            // After `](#`, the headings a link can go to.
-            reference
-                .or_else(|| {
-                    let r = edit::citation_prefix(text, &self.doc, sel.head)?;
-                    Some((r.clone(), rinee_core::cite::suggestions(&self.doc, &text[r])))
-                })
-                .or_else(|| {
-                    let r = edit::anchor_prefix(text, &self.doc, sel.head)?;
-                    let items = outline::anchor_suggestions(&self.doc, &text[r.clone()]);
-                    Some((r, items))
-                })
-                .or_else(|| {
-                    let (r, images) = edit::path_prefix(text, &self.doc, sel.head)?;
-                    let (dir, listed, Some(paths)) = self.nearby.as_ref()? else { return None };
-                    if *listed != images {
-                        return None;
-                    }
-                    let others: Vec<String> =
-                        paths.iter().filter(|p| Some(p.as_str()) != self.doc_path.as_deref()).cloned().collect();
-                    Some((r.clone(), rinee_core::quick_open::link_suggestions(&text[r], &others, dir)))
-                })
-                .or_else(|| {
-                    let r = edit::fence_language_prefix(text, sel.head)?;
-                    Some((r.clone(), rinee_core::highlight::language_suggestions(&text[r])))
-                })
-                .or_else(|| {
-                    // Replaced, colon and all, by the emoji itself.
-                    let r = edit::emoji_prefix(text, &self.doc, sel.head)?;
-                    Some((r.clone(), rinee_core::emoji::suggestions(&text[r.start + 1..r.end])))
-                })
-        });
-        self.completion = found.flatten().and_then(|(range, items)| {
-            let prefix = &self.buf.text()[range.clone()];
-            // Nothing to offer, or the label is complete.
-            if items.is_empty() || items.iter().any(|(l, _)| l == prefix) {
-                return None;
+        if !sel.is_empty() {
+            self.completion = None;
+            return;
+        }
+        let found = match rinla::complete(st.analysis(), sel.head) {
+            // A place in Rin: what Rin accepts there, or nothing.
+            Ok(Some(c)) => {
+                let targets = &st.snapshot().presentation().numbering.targets;
+                let items = (c.items.into_iter())
+                    .map(|i| Offer {
+                        // A label reads as references to it do: "Table 2".
+                        detail: match i.kind {
+                            rinla::Kind::Label => targets.get(&i.label).map_or(i.detail, |t| t.text.clone()),
+                            _ => i.detail,
+                        },
+                        label: i.label,
+                        insert: i.insert,
+                        caret: i.caret,
+                    })
+                    .collect();
+                Some((c.range, items))
             }
-            let selected = self.completion.as_ref().filter(|c| c.range.start == range.start).map_or(0, |c| c.selected);
-            Some(Completion { selected: selected.min(items.len() - 1), range, items })
+            Ok(None) => self.own_completion(&st),
+            Err(e) => {
+                web_sys::console::error_1(&format!("completion at a caret outside the text: {e:?}").into());
+                None
+            }
+        };
+        self.completion = found.filter(|(_, items): &(_, Vec<Offer>)| !items.is_empty()).map(|(range, items)| {
+            let kept = self.completion.as_ref().filter(|c| c.range.start == range.start).map_or(0, |c| c.selected);
+            let selected = kept.min(items.len() - 1);
+            Completion { state: st.clone(), range, caret: sel.head, items, selected }
         });
+    }
+
+    /// Rinee's own completion, where Rin has none: an address's path, a
+    /// code fence's language, an emoji's shortcode. Nothing once what is
+    /// typed is complete.
+    fn own_completion(&self, st: &State) -> Option<(std::ops::Range<usize>, Vec<Offer>)> {
+        let (text, doc, caret) = (st.text(), st.analysis().document(), st.selection().head);
+        let found = edit::path_prefix(text, doc, caret)
+            .and_then(|(r, images)| {
+                let (dir, listed, Some(paths)) = self.nearby.as_ref()? else { return None };
+                if *listed != images {
+                    return None;
+                }
+                let others: Vec<String> = paths.iter().filter(|p| Some(p.as_str()) != self.path()).cloned().collect();
+                Some((r.clone(), rinee_core::quick_open::link_suggestions(&text[r], &others, dir)))
+            })
+            .or_else(|| {
+                let r = edit::fence_language_prefix(text, caret)?;
+                Some((r.clone(), rinee_core::highlight::language_suggestions(&text[r])))
+            })
+            .or_else(|| {
+                // Replaced, colon and all, by the emoji itself.
+                let r = edit::emoji_prefix(text, doc, caret)?;
+                Some((r.clone(), rinee_core::emoji::suggestions(&text[r.start + 1..r.end])))
+            })?;
+        let (range, items) = found;
+        if items.iter().any(|(l, _)| *l == text[range.clone()]) {
+            return None;
+        }
+        Some((range, items.into_iter().map(Offer::plain).collect()))
     }
 
     /// Lists the documents (or pictures) under `dir` for address
@@ -1214,14 +1354,36 @@ impl Editor {
         });
     }
 
-    /// Completes the reference being typed with suggestion `i`.
+    /// Writes suggestion `i` of the open completion, as a change of the
+    /// state it was offered for; then offers what may follow (the sources,
+    /// after `@cite(`).
     pub fn accept_completion(&mut self, i: usize) {
         let Some(c) = self.completion.take() else { return };
-        let Some((label, _)) = c.items.get(i) else { return };
-        let caret = c.range.start + label.len();
-        self.buf.replace_with_selection(c.range, label, Selection::caret(caret), EditKind::Other);
+        let Some(offer) = c.items.get(i) else { return };
+        let edit = Replace { range: c.range.clone(), text: offer.insert.clone() };
+        let after = Selection::caret(c.range.start + offer.caret);
+        let Ok(change) = Change::at(&c.state, vec![edit], after) else {
+            web_sys::console::error_1(&"completion out of its text".into());
+            return;
+        };
+        match self.session.commit(change, EditKind::Other) {
+            Ok(done) => {
+                self.published(&done.old, &done.new);
+            }
+            // The text changed since these were offered: offer again.
+            Err(Rejected::Stale) => {
+                self.update_completion();
+                self.notify();
+                return;
+            }
+            Err(why) => {
+                web_sys::console::error_1(&format!("completion not applied: {why:?}").into());
+                return;
+            }
+        }
         self.render();
         self.apply_selection();
+        self.update_completion();
         self.notify();
         self.focus();
     }
@@ -1302,58 +1464,77 @@ impl Editor {
                 let data = e.data().or_else(|| e.data_transfer().and_then(|d| d.get_data("text/plain").ok()));
                 let Some(data) = data else { return };
                 match target.filter(|_| kind == "insertReplacementText") {
-                    Some(r) => self.buf.replace(r, &data, EditKind::Other),
+                    Some(r) => {
+                        self.apply(edit::replace(&self.state(), r, &data));
+                    }
                     None => {
-                        if !(self.pair_brackets && edit::type_bracket(&mut self.buf, &data)) {
-                            self.buf.insert(&data);
+                        let paired = self.pair_brackets && self.apply_some(edit::type_bracket(&self.state(), &data));
+                        if !paired {
+                            self.apply(edit::insert(&self.state(), &data));
                         }
                     }
                 }
             }
             "insertParagraph" | "insertLineBreak" => {
-                self.parse();
-                edit::newline(&mut self.buf, &self.doc, kind == "insertLineBreak");
+                self.apply(edit::newline(&self.state(), kind == "insertLineBreak"));
             }
-            "deleteContentBackward" | "deleteContentForward" if !self.buf.selection().is_empty() => {
-                self.parse();
-                let r = edit::widen_deletion(&self.doc, self.buf.selection().range());
-                let start = r.start;
-                self.buf.replace_with_selection(r, "", Selection::caret(start), EditKind::Other);
+            "deleteContentBackward" | "deleteContentForward" if !self.state().selection().is_empty() => {
+                let r = edit::widen_deletion(self.state().analysis().document(), self.state().selection().range());
+                self.apply(edit::replace(&self.state(), r, ""));
             }
             "deleteContentBackward" => {
-                if !(self.pair_brackets && edit::delete_pair(&mut self.buf)) {
-                    self.buf.delete_backward();
+                let paired = self.pair_brackets && self.apply_some(edit::delete_pair(&self.state()));
+                if !paired {
+                    self.apply_some(edit::delete_backward(&self.state()));
                 }
             }
-            "deleteContentForward" => self.buf.delete_forward(),
+            "deleteContentForward" => {
+                self.apply_some(edit::delete_forward(&self.state()));
+            }
             k if k.starts_with("delete") => match target {
                 Some(r) if !r.is_empty() => {
-                    self.parse();
-                    let r = edit::widen_deletion(&self.doc, r);
-                    let start = r.start;
-                    self.buf.replace_with_selection(r, "", Selection::caret(start), EditKind::Other);
+                    let r = edit::widen_deletion(self.state().analysis().document(), r);
+                    self.apply(edit::replace(&self.state(), r, ""));
                 }
-                _ if k.contains("Backward") => self.buf.delete_backward(),
-                _ => self.buf.delete_forward(),
+                _ if k.contains("Backward") => {
+                    self.apply_some(edit::delete_backward(&self.state()));
+                }
+                _ => {
+                    self.apply_some(edit::delete_forward(&self.state()));
+                }
             },
             "insertFromDrop" => {
                 if let Some(text) = e.data_transfer().and_then(|d| d.get_data("text/plain").ok()) {
-                    edit::paste(&mut self.buf, &text);
+                    self.apply(edit::paste(&self.state(), &text));
                 }
             }
             "historyUndo" => {
-                self.buf.undo();
+                if let Some(c) = self.session.undo() {
+                    self.published(&c.old, &c.new);
+                }
             }
             "historyRedo" => {
-                self.buf.redo();
+                if let Some(c) = self.session.redo() {
+                    self.published(&c.old, &c.new);
+                }
             }
-            "formatBold" => edit::toggle_wrap(&mut self.buf, "**", "**"),
-            "formatItalic" => edit::toggle_wrap(&mut self.buf, "*", "*"),
-            "formatStrikeThrough" => edit::toggle_wrap(&mut self.buf, "~~", "~~"),
+            "formatBold" => {
+                self.apply(edit::toggle_wrap(&self.state(), "**", "**"));
+            }
+            "formatItalic" => {
+                self.apply(edit::toggle_wrap(&self.state(), "*", "*"));
+            }
+            "formatStrikeThrough" => {
+                self.apply(edit::toggle_wrap(&self.state(), "~~", "~~"));
+            }
             // From the system's Font menu (the right click's, too), as
             // Format's own items write them.
-            "formatSubscript" => edit::toggle_wrap(&mut self.buf, "~", "~"),
-            "formatSuperscript" => edit::toggle_wrap(&mut self.buf, "^", "^"),
+            "formatSubscript" => {
+                self.apply(edit::toggle_wrap(&self.state(), "~", "~"));
+            }
+            "formatSuperscript" => {
+                self.apply(edit::toggle_wrap(&self.state(), "^", "^"));
+            }
             _ => return,
         }
         self.after_edit();
@@ -1361,16 +1542,22 @@ impl Editor {
 
     fn on_composition_start(&mut self) {
         self.sync_selection();
-        self.composing = Some(self.buf.selection());
+        self.composing = Some(self.state());
     }
 
     fn commit_composition(&mut self, data: &str) {
-        let Some(sel) = self.composing.take() else { return };
+        let Some(st) = self.composing.take() else { return };
+        let sel = st.selection();
         // The browser edited the DOM during composition: rebuild what it touched.
         self.invalidate(sel.range().start, sel.range().end);
-        self.buf.set_selection(sel);
         if !data.is_empty() || !sel.is_empty() {
-            self.buf.replace(sel.range(), data, EditKind::Other);
+            let e = edit::replace(&st, sel.range(), data);
+            if let Err(why) = self.session.commit(e.change, e.kind).map(|c| self.published(&c.old, &c.new)) {
+                // The text changed while composing: what was composed was
+                // typed over another text, and is dropped.
+                web_sys::console::warn_1(&format!("composition not applied: {why:?}").into());
+                self.invalidate(0, usize::MAX);
+            }
         }
         self.after_edit();
     }
@@ -1404,8 +1591,7 @@ impl Editor {
         if key == "Tab" && !cmd && !e.alt_key() {
             e.prevent_default();
             self.sync_selection();
-            self.parse();
-            if edit::indent(&mut self.buf, &self.doc, e.shift_key()) {
+            if self.apply_some(edit::indent(&self.state(), e.shift_key())) {
                 self.after_edit();
             }
             return;
@@ -1415,8 +1601,7 @@ impl Editor {
         if key == "Enter" && !cmd {
             e.prevent_default();
             self.sync_selection();
-            self.parse();
-            edit::newline(&mut self.buf, &self.doc, e.shift_key());
+            self.apply(edit::newline(&self.state(), e.shift_key()));
             self.after_edit();
             return;
         }
@@ -1427,8 +1612,9 @@ impl Editor {
                 "k" => {
                     e.prevent_default();
                     self.sync_selection();
-                    self.parse();
-                    self.killed = edit::kill_line(&mut self.buf, &self.doc);
+                    let (e, killed) = edit::kill_line(&self.state());
+                    self.apply(e);
+                    self.killed = killed;
                     self.after_edit();
                     return;
                 }
@@ -1437,7 +1623,7 @@ impl Editor {
                     self.sync_selection();
                     if !self.killed.is_empty() {
                         let killed = self.killed.clone();
-                        self.buf.insert(&killed);
+                        self.apply(edit::insert(&self.state(), &killed));
                         self.after_edit();
                     }
                     return;
@@ -1509,8 +1695,8 @@ impl Editor {
 
     /// Moving away from the reference being typed closes its completion.
     fn close_stale_completion(&mut self) {
-        let sel = self.buf.selection();
-        if self.completion.as_ref().is_some_and(|c| !sel.is_empty() || sel.head != c.range.end) {
+        let sel = self.state().selection();
+        if self.completion.as_ref().is_some_and(|c| !sel.is_empty() || sel.head != c.caret) {
             self.close_completion();
         }
     }
@@ -1545,12 +1731,12 @@ impl Editor {
         e.prevent_default();
         self.widget_pressed = true;
         let sel = if extend {
-            let anchor = self.buf.selection().anchor;
+            let anchor = self.state().selection().anchor;
             Selection::new(anchor, if anchor <= start { end } else { start })
         } else {
             Selection::caret(caret)
         };
-        self.buf.set_selection(sel);
+        self.session.set_selection(sel);
         self.close_stale_completion();
         self.render();
         // The press's own focusing was prevented. Placed first, the
@@ -1564,6 +1750,11 @@ impl Editor {
 
     fn on_pointer_up(&mut self) {
         self.pointer_down = false;
+        // Text being composed keeps the selection it started from, which
+        // its commit is bound to.
+        if self.composing.is_some() {
+            return;
+        }
         if self.sync_selection() && (self.render() || self.selection_resolved) {
             self.apply_selection();
         }
@@ -1582,9 +1773,11 @@ impl Editor {
             e.prevent_default();
             if url.starts_with('#') {
                 // A link within the document goes to its heading's text.
-                self.parse();
-                if let Some(start) = outline::anchor_target(&self.doc, &url) {
-                    self.go_to(start + heading_marks(&self.buf.text()[start..]));
+                let st = self.state();
+                if let Some(start) =
+                    url.strip_prefix('#').and_then(|n| st.analysis().semantics().anchor(n)).map(|a| a.at)
+                {
+                    self.go_to(start + heading_marks(&self.state().text()[start..]));
                 }
                 return;
             }
@@ -1604,8 +1797,11 @@ impl Editor {
             if let Some(p) = marker.find('[') {
                 let at = start + p + 1;
                 let done = marker[p + 1..].starts_with(['x', 'X']);
-                let keep = self.buf.selection();
-                self.buf.replace_with_selection(at..at + 1, if done { " " } else { "x" }, keep, EditKind::Other);
+                let st = self.state();
+                let mark = Replace { range: at..at + 1, text: (if done { " " } else { "x" }).to_owned() };
+                if let Ok(change) = Change::keeping(&st, vec![mark]) {
+                    self.apply(Edit { change, kind: EditKind::Other });
+                }
                 self.after_edit();
             }
         }
@@ -1614,26 +1810,24 @@ impl Editor {
     /// The selected source text.
     pub fn selected_text(&mut self) -> String {
         self.sync_selection();
-        self.buf.text()[self.buf.selection().range()].to_owned()
+        self.state().text()[self.state().selection().range()].to_owned()
     }
 
     fn on_copy(&mut self, e: &ClipboardEvent, cut: bool) {
         self.sync_selection();
-        if self.buf.selection().is_empty() {
+        if self.state().selection().is_empty() {
             return;
         }
         // All of a bold word's text is the bold word: its hidden markers
         // come along, so it pastes bold and leaves no empty `****`.
-        self.parse();
-        let r = edit::widen_deletion(&self.doc, self.buf.selection().range());
-        let text = self.buf.text()[r.clone()].to_owned();
+        let r = edit::widen_deletion(self.state().analysis().document(), self.state().selection().range());
+        let text = self.state().text()[r.clone()].to_owned();
         e.prevent_default();
         if let Some(dt) = e.clipboard_data() {
             let _ = dt.set_data("text/plain", &text);
         }
         if cut {
-            let start = r.start;
-            self.buf.replace_with_selection(r, "", Selection::caret(start), EditKind::Other);
+            self.apply(edit::replace(&self.state(), r, ""));
             self.after_edit();
         }
     }
@@ -1644,12 +1838,17 @@ impl Editor {
     pub fn drop_text_at(&mut self, x: f64, y: f64, text: &str, copy: bool) {
         let dragging = self.dragging.take();
         let Some(to) = self.source_at_point(x, y) else { return };
-        self.parse();
-        match dragging {
-            Some(from) => edit::move_text(&mut self.buf, &self.doc, from, to, copy),
-            None if !text.is_empty() => edit::drop_text(&mut self.buf, to, text),
+        let st = self.state();
+        let e = match dragging {
+            Some((start, end)) => {
+                // Dragged from an older text: it is not there to move.
+                let (Some(start), Some(end)) = (st.resolve(start), st.resolve(end)) else { return };
+                edit::move_text(&st, start..end, to, copy)
+            }
+            None if !text.is_empty() => edit::drop_text(&self.state(), to, text),
             None => return,
-        }
+        };
+        self.apply(e);
         self.after_edit();
     }
 
@@ -1680,22 +1879,41 @@ impl Editor {
             return;
         }
         self.sync_selection();
-        edit::paste(&mut self.buf, &text);
+        self.apply(edit::paste(&self.state(), &text));
         self.after_edit();
     }
 }
 
 /// Looks up rendered resources, noting which are missing.
+/// The font family the front matter names, which formulas set their text
+/// in; `None` for the bundled STIX Two Text.
+fn math_font(snapshot: &Snapshot) -> Option<String> {
+    rinee_core::pdf::text_font(snapshot.analysis().document()).map(str::to_owned)
+}
+
+/// A new session's id: each document opened is a new session, so a
+/// revision counted again from 0 is never taken for an older one.
+fn next_session() -> SessionId {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    SessionId(NEXT.fetch_add(1, Ordering::Relaxed))
+}
+
 struct Lookup<'a> {
     /// The document's errors, in source order.
     errors: &'a [rinee_core::Diagnostic],
-    math: &'a HashMap<(String, bool), Res>,
-    images: &'a HashMap<String, Res>,
+    math: &'a HashMap<MathKey, Res>,
+    /// The font the front matter names for formulas' text.
+    math_font: Option<String>,
+    /// The resource context.
+    context: u64,
+    images: &'a HashMap<ImageKey, Res>,
     numbering: &'a refs::Numbering,
     bibliography: &'a rinee_core::cite::Bibliography,
-    missing_math: RefCell<Vec<(String, bool)>>,
-    missing_images: RefCell<Vec<String>>,
-    anchors: &'a std::collections::HashSet<String>,
+    semantics: &'a rinee_core::rinc::semantics::Semantics,
+    /// Formulas to typeset, each with what the backend is sent of it.
+    missing_math: RefCell<Vec<(MathKey, Standalone)>>,
+    missing_images: RefCell<Vec<ImageKey>>,
 }
 
 impl Resources for Lookup<'_> {
@@ -1712,7 +1930,7 @@ impl Resources for Lookup<'_> {
     }
 
     fn has_anchor(&self, anchor: &str) -> bool {
-        self.anchors.contains(anchor)
+        self.semantics.anchor(anchor).is_some()
     }
 
     fn reference(&self, label: &str) -> RefTarget {
@@ -1731,13 +1949,15 @@ impl Resources for Lookup<'_> {
     }
 
     /// A formula typeset as the PDF sets it, once the backend has.
-    fn math_svg(&self, math: &str, display: bool) -> Option<String> {
-        let key = (math.to_owned(), display);
+    fn math_svg(&self, math: &str, parsed: &rinee_core::rinc::math::Parsed, display: bool) -> Option<String> {
+        let key = (math.to_owned(), display, self.math_font.clone(), self.context);
         match self.math.get(&key) {
             Some(Res::Ready(svg)) => Some(svg.clone()),
             Some(_) => None,
             None => {
-                self.missing_math.borrow_mut().push(key);
+                let mode = if display { Mode::Display } else { Mode::Inline };
+                let formula = Standalone { source: math.into(), mode, parsed: parsed.clone() };
+                self.missing_math.borrow_mut().push((key, formula));
                 None
             }
         }
@@ -1751,11 +1971,12 @@ impl Resources for Lookup<'_> {
     }
 
     fn image_src(&self, url: &str) -> Option<String> {
-        match self.images.get(url) {
+        let key = (self.context, url.to_owned());
+        match self.images.get(&key) {
             Some(Res::Ready(src)) => Some(src.clone()),
             Some(_) => None,
             None => {
-                self.missing_images.borrow_mut().push(url.to_owned());
+                self.missing_images.borrow_mut().push(key);
                 None
             }
         }
@@ -1874,8 +2095,9 @@ fn install_listeners(ed: &Handle) {
     listen(&root, "dragstart", move |_: web_sys::DragEvent| {
         with(&me, |ed| {
             ed.sync_selection();
-            let r = ed.buf.selection().range();
-            ed.dragging = (!r.is_empty()).then_some(r);
+            let st = ed.state();
+            let r = st.selection().range();
+            ed.dragging = (!r.is_empty()).then(|| (st.anchor(r.start), st.anchor(r.end)));
         })
     });
     let me = w;

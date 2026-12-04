@@ -7,7 +7,6 @@
 
 use std::ops::Range;
 
-use crate::Diagnostic;
 use crate::color::Color;
 
 pub type Span = Range<usize>;
@@ -18,9 +17,6 @@ pub struct Document {
     pub blocks: Vec<Block>,
     /// Every label the document gives, in source order.
     pub labels: Vec<Label>,
-    /// What parsing found wrong, in source order. The tree is still the
-    /// best reading of the source.
-    pub diagnostics: Vec<Diagnostic>,
 }
 
 /// A label as written: `{#name}`, or `#name` in an image's braces.
@@ -92,6 +88,9 @@ pub enum BlockKind {
         /// with `\n`.
         lines: Vec<Span>,
         label: Option<String>,
+        /// `math` parsed as display math. Its spans are offsets into
+        /// `math`.
+        formula: crate::math::Parsed,
     },
     Quote(Vec<Block>),
     List(List),
@@ -198,6 +197,22 @@ pub struct DefItem {
     pub defs: Vec<Definition>,
 }
 
+impl DefItem {
+    /// The term's text.
+    pub fn term_inlines(&self) -> &[Inline] {
+        match &self.term.kind {
+            BlockKind::Paragraph(i) => i,
+            BlockKind::Figure { image, .. } => std::slice::from_ref(image),
+            _ => &[],
+        }
+    }
+
+    /// The term, then each definition's blocks.
+    pub fn parts(&self) -> impl Iterator<Item = &[Block]> {
+        std::iter::once(std::slice::from_ref(&self.term)).chain(self.defs.iter().map(|d| d.blocks.as_slice()))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Definition {
     pub span: Span,
@@ -292,6 +307,12 @@ impl ContainerKind {
     pub fn from_name(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|k| k.name().eq_ignore_ascii_case(name))
     }
+
+    /// Callouts are boxes; the rest are numbered math environments
+    /// (except proofs, which are unnumbered).
+    pub fn is_callout(self) -> bool {
+        matches!(self, Self::Note | Self::Tip | Self::Warning | Self::Important | Self::Caution | Self::Details)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -317,6 +338,8 @@ pub enum InlineKind {
     Math {
         math: String,
         content: Span,
+        /// `math` parsed as inline math. Its spans are offsets into `math`.
+        formula: Box<crate::math::Parsed>,
     },
     /// `*emph*` or `_emph_`
     Emph(Vec<Inline>),

@@ -321,6 +321,14 @@ try {
   await test("composing inside bold text", "**bo|ld**", () => compose("ư", "ươ", "ươ"), "**boươ|ld**");
   await test("composing at the end of bold text", "**bold|**", () => compose("ă", "ắ", "ắ"), "**boldắ|**");
   await test("composing over a selection replaces it", "a |bc| d", () => compose("か", "かな", "仮名"), "a 仮名| d");
+  await test("a button released while composing keeps what is composed", "a |b", async () => {
+    await send("Input.imeSetComposition", { text: "にほ", selectionStart: 2, selectionEnd: 2 });
+    await sleep(20);
+    await evaluate("document.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }))");
+    await sleep(20);
+    await send("Input.insertText", { text: "日本" });
+    await sleep(30);
+  }, "a 日本|b");
 
   console.log("enter");
   await test("enter makes a paragraph", "one|", () => key("Enter"), "one\n\n|");
@@ -506,7 +514,7 @@ try {
     if (Math.abs(gap - 4) > 1) throw new Error(`popup is ${gap}px below the caret`);
     await expectEq(
       "[...document.querySelectorAll('.completion li')].map(li => [...li.children].map(c => c.textContent).join(' ')).join(' / ')",
-      "tbl-speed Table 1 / eq-t Equation 1 / sec-intro Section 1",
+      "tbl-speed Table 1 / sec-intro Section 1 / eq-t Equation 1",
     );
     await key("Enter");
     await sleep(30);
@@ -522,6 +530,18 @@ try {
     );
     await key("Enter");
   }, citeDoc + "@cite(knuth‸)");
+  await test("typing @ci offers @cite; taking it opens the sources", citeDoc + "‸", async () => {
+    await type("@ci");
+    await sleep(80);
+    await expectEq("document.querySelector('.completion li .completion-label')?.textContent", "@cite");
+    await key("Enter");
+    await sleep(80);
+    await expectEq(
+      "[...document.querySelectorAll('.completion li')].map(li => [...li.children].map(c => c.textContent).join(' ')).join(' / ')",
+      "knuth The TeXbook / lamport LaTeX",
+    );
+    await key("Enter");
+  }, citeDoc + "@cite(knuth‸)");
   await test("arrows pick a suggestion, Escape closes", refDoc + "‸", async () => {
     await type("@ref(");
     await key("ArrowDown");
@@ -529,7 +549,7 @@ try {
     // The editor points a screen reader at the picked suggestion, and stops
     // once the list closes.
     const pointed = "(e => [e.getAttribute('aria-controls'), document.getElementById(e.getAttribute('aria-activedescendant'))?.firstElementChild?.textContent].join(','))(document.querySelector('.editor'))";
-    await expectEq(pointed, "completion-list,sec-intro");
+    await expectEq(pointed, "completion-list,tbl-speed");
     await key("Escape");
     await expectEq("document.querySelectorAll('.completion').length", 0);
     await expectEq(pointed, ",");
@@ -882,12 +902,25 @@ try {
     window.__args = {};
     window.__listeners = {};
     const preset = (k, d) => JSON.parse(sessionStorage.getItem(k) ?? JSON.stringify(d));
+    // An export request's envelope (rinee_core::export), for tests to read.
+    const envelope = (b) => {
+      const v = new DataView(b.buffer, b.byteOffset, b.byteLength);
+      let at = 0;
+      const u64 = () => { const n = Number(v.getBigUint64(at, true)); at += 8; return n; };
+      const str = () => { const n = v.getUint32(at, true); const s = new TextDecoder().decode(b.subarray(at + 4, at + 4 + n)); at += 4 + n; return s; };
+      const opt = () => b[at++] ? str() : null;
+      const session = u64(), revision = u64(), context = u64(), docPath = opt();
+      const target = b[at++] ? "title" : "outPath";
+      return { session, revision, context, docPath, [target]: str(), frame: b.length - at };
+    };
+    const exported = (r, warnings) => ({ session: r.session, revision: r.revision, context: r.context, warnings });
     window.__TAURI__ = {
       core: { invoke: async (cmd, args) => {
         __calls.push(cmd);
-        __args[cmd] = args;
+        __args[cmd] = cmd === "export_pdf" || cmd === "print_pdf" ? envelope(args) : args;
+        if (cmd === "save_image" && window.__saveImage) return window.__saveImage(args);
         if (cmd === "save_image") return "assets/" + args.name;
-        if (cmd === "import_image") return args.path.split("/").pop();
+        if (cmd === "import_image") return { path: args.path.split("/").pop(), copied: false };
         if (cmd === "take_recovery") return preset("recovery", null);
         if (cmd === "custom_css") return preset("css", "");
         if (cmd === "show_document") return preset("shown", false);
@@ -898,9 +931,14 @@ try {
           if (preset("writeError", false)) throw "disk full";
           return 2;
         }
-        if (cmd === "export_pdf") return [];
-        if (cmd === "render_math") return args.math.includes("drawn") ? '<svg class="drawn"></svg>' : null;
-        if (cmd === "print_pdf") return preset("printWarnings", []);
+        if (cmd === "export_pdf") return exported(__args[cmd], []);
+        // The request's frame holds the formula's source as it is.
+        if (cmd === "render_math") return new TextDecoder().decode(args).includes("drawn") ? '<svg class="drawn"></svg>' : null;
+        if (cmd === "print_pdf") {
+          // A test can hold the answer, as a slow print would.
+          await window.__printHeld;
+          return exported(__args[cmd], preset("printWarnings", []));
+        }
         if (cmd === "documents_under") return window.__under ?? [];
         if (cmd === "images_under") return window.__images ?? [];
         if (cmd === "search_folder") return window.__hits ?? [];
@@ -911,6 +949,7 @@ try {
         }
         if (cmd === "list_folder") return window.__folders?.[args.dir] ?? { folders: [], documents: window.__docs ?? [] };
         if (cmd === "drop_info") return window.__dropInfo ?? { text: null, copy: false };
+        if (cmd === "image_src" && window.__imageSrc) return window.__imageSrc(args);
         if (cmd === "image_src" && args.url === "shown.png") return "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
         if (cmd === "image_src") throw "unavailable";
         return null;
@@ -957,7 +996,9 @@ try {
   await test("a pasted image is saved, then linked after the paragraph", "one tw|o\n\nthree", async () => {
     await pasteImage("shot 1.png");
     await sleep(100);
-    await expectEq(calls("write_file", "save_image"), "write_file,save_image");
+    await expectEq(calls("write_file", "save_image", "keep_assets"), "write_file,save_image,keep_assets");
+    // Linked, the copy is no longer one to take back.
+    await expectEq("JSON.stringify(__args.keep_assets.paths)", JSON.stringify(["assets/shot 1.png"]));
   }, "one two\n\n![](assets/shot%201.png)|\n\nthree");
   await test("a dropped image is linked where it lands", "first\n\nsecond", async () => {
     await evaluate(`(() => {
@@ -1311,6 +1352,48 @@ try {
     results.push(name === "/docs/a.rin");
     console.log(name === "/docs/a.rin" ? "  ok  Save As offers the file's own name" : `FAIL  Save As offers the file's own name (${name})`);
   }
+  {
+    // An image still being found beside the old file when the document is
+    // saved elsewhere is not shown: it isn't beside the new one.
+    await reloadApp({ disk: "Start\n\n![x](late.png)", savePath: "/new/b.rin" });
+    await evaluate(`window.__asked = []; window.__imageSrc = async (args) => {
+      __asked.push(args.docPath);
+      if (args.docPath !== "/old/a.rin") throw "unavailable";
+      await new Promise(r => setTimeout(r, 400));
+      return "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+    }`);
+    await evaluate(`__listeners["open-file"][0]({ payload: "/old/a.rin" })`);
+    await sleep(50);
+    await evaluate(`__listeners["menu"][0]({ payload: "save_as" })`);
+    await sleep(700);
+    const shown = await evaluate("!!document.querySelector('.editor img[src^=\"data:\"]')");
+    const asked = await evaluate("__asked.join()");
+    await evaluate("window.__imageSrc = null");
+    const ok = !shown && asked === "/old/a.rin,/new/b.rin";
+    results.push(ok);
+    console.log(ok ? "  ok  an image found beside the old file is not shown after Save As" : `FAIL  an image found beside the old file is not shown after Save As (shown ${shown}, asked ${asked})`);
+  }
+  {
+    // An image stored beside the old file while the document is saved
+    // elsewhere is not linked: its address is from the old folder.
+    await reloadApp({ disk: "Start", savePath: "/new/b.rin" });
+    await evaluate(`__listeners["open-file"][0]({ payload: "/old/a.rin" })`);
+    await sleep(100);
+    await evaluate(`window.__saveImage = async (args) => { await new Promise(r => setTimeout(r, 300)); return "assets/" + args.name; }`);
+    await pasteImage("late.png");
+    await sleep(50);
+    await evaluate(`__listeners["menu"][0]({ payload: "save_as" })`);
+    await sleep(600);
+    const text = await evaluate("wasmBindings.rinee_text()");
+    const said = await evaluate("document.querySelector('.status-msg')?.textContent");
+    // The copy stored beside the old file is taken back.
+    const removed = await evaluate("JSON.stringify(__args.remove_asset ?? null)");
+    await evaluate("window.__saveImage = null");
+    const ok = text === "Start" && said === "The document moved while its images were stored: add them again"
+      && removed === JSON.stringify({ docPath: "/old/a.rin", path: "assets/late.png" });
+    results.push(ok);
+    console.log(ok ? "  ok  an image stored beside the old file is not linked after Save As, and is removed" : `FAIL  an image stored beside the old file is not linked after Save As (${JSON.stringify(text)}, ${JSON.stringify(said)}, ${removed})`);
+  }
   for (const [text, expected] of [["Notes\n\n## Q3 *Report*: draft\n", "Q3 Report draft.rin"], ["Just text.", "Untitled.rin"]]) {
     // A document not saved yet is offered a name from its first heading.
     await reloadApp({ savePath: null });
@@ -1322,17 +1405,32 @@ try {
     console.log(name === expected ? `  ok  Save offers ${expected}` : `FAIL  Save offers ${expected} (${name})`);
   }
   {
-    // Print sends the document, and says when the PDF has warnings.
+    // Print sends the document's analysis, and says when the PDF has warnings.
     await reloadApp({ disk: "# Plan", printWarnings: ["image x.png was not found"] });
     await openFile("/docs/p.rin");
     await evaluate(`__listeners["menu"][0]({ payload: "print" })`);
     await sleep(100);
-    const args = await evaluate("JSON.stringify(__args.print_pdf)");
+    const args = await evaluate("JSON.stringify((({ docPath, title, frame }) => ({ docPath, title, frame: frame > 29 }))(__args.print_pdf))");
     const msg = await evaluate("document.querySelector('.status-msg').textContent");
-    const ok = args === JSON.stringify({ source: "# Plan", docPath: "/docs/p.rin", title: "p.rin" })
+    const ok = args === JSON.stringify({ docPath: "/docs/p.rin", title: "p.rin", frame: true })
       && msg === "Printing with 1 warning(s): image x.png was not found";
     results.push(ok);
     console.log(ok ? "  ok  Print sends the document as a PDF" : `FAIL  Print sends the document (${args}, ${msg})`);
+  }
+  {
+    // Warnings of a revision edited since are not said: their lines may be others now.
+    await reloadApp({ disk: "# Plan", printWarnings: ["line 1: image x.png was not found"] });
+    await openFile("/docs/p.rin");
+    await evaluate("void (window.__printHeld = new Promise((r) => { window.__releasePrint = r; }))");
+    await evaluate(`__listeners["menu"][0]({ payload: "print" })`);
+    await sleep(100);
+    await type("!");
+    await evaluate("window.__releasePrint()");
+    await sleep(100);
+    const msg = await evaluate("document.querySelector('.status-msg')?.textContent ?? ''");
+    const ok = !msg.includes("warning");
+    results.push(ok);
+    console.log(ok ? "  ok  Print does not say warnings of an edited revision" : `FAIL  Print warnings of an edited revision (${msg})`);
   }
   {
     // Show in Finder: an untitled document says to save first; a saved one asks the backend.
@@ -1640,6 +1738,25 @@ try {
     const ok = seen === "dialog_save,export_pdf,export_pdf" && out === "/docs/report.rin";
     results.push(ok);
     console.log(ok ? "  ok  exporting again reuses the last PDF's path" : `FAIL  export again (${seen}, ${out})`);
+  }
+  {
+    // A document with errors isn't sent: its first error is selected and said.
+    await reloadApp();
+    await load("# T\n\nSee $x + (y$ and $(z$.\n");
+    await sleep(100);
+    await evaluate(`__listeners["menu"][0]({ payload: "export_pdf" })`);
+    await sleep(100);
+    await evaluate(`__listeners["menu"][0]({ payload: "print" })`);
+    await sleep(100);
+    const seen = await evaluate(calls("dialog_save", "export_pdf", "print_pdf"));
+    const msg = await evaluate("document.querySelector('.status-msg').textContent");
+    // In the first formula, `x + (y`.
+    const selected = await evaluate("JSON.stringify(Array.from(wasmBindings.rinee_selection()))");
+    const [from, to] = JSON.parse(selected);
+    const ok = seen === "" && msg === "Fix the errors first: Line 3: unclosed `(` (and 1 more errors)"
+      && from >= 10 && from < to && to <= 16;
+    results.push(ok);
+    console.log(ok ? "  ok  a document with errors is neither exported nor printed" : `FAIL  errors stop export (${seen}, ${msg}, ${selected})`);
   }
   {
     await reloadApp();

@@ -1,7 +1,8 @@
 //! The document's outline: its top-level headings.
 
-use crate::ast::{BlockKind, Document, plain_text};
 use crate::refs::Numbering;
+use rinc::Analysis;
+use rinc::ast::{BlockKind, Document, plain_text};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
@@ -32,107 +33,10 @@ pub fn outline(doc: &Document, numbering: &Numbering) -> Vec<Entry> {
         .collect()
 }
 
-/// The heading a link to `#anchor` goes to: the one labelled `anchor`, or
-/// else the one whose slug it is (`## Next steps` is `#next-steps`; repeats
-/// take `-1`, `-2`, as on GitHub). Returns where the heading starts.
-pub fn anchor_target(doc: &Document, anchor: &str) -> Option<usize> {
-    let anchor = anchor.strip_prefix('#')?;
-    let labelled = doc.blocks.iter().find_map(|b| match &b.kind {
-        BlockKind::Heading { label: Some(l), .. } if l == anchor => Some(b.span.start),
-        _ => None,
-    });
-    labelled.or_else(|| slugs(doc).into_iter().find(|(_, s)| s == anchor).map(|(start, _)| start))
-}
-
 /// Every name a `#anchor` link can use: the headings' labels and slugs.
-pub fn anchors(doc: &Document) -> std::collections::HashSet<String> {
-    let labels = doc.blocks.iter().filter_map(|b| match &b.kind {
-        BlockKind::Heading { label: Some(l), .. } => Some(l.clone()),
-        _ => None,
-    });
-    labels.chain(slugs(doc).into_iter().map(|(_, s)| s)).collect()
-}
-
-/// Headings to offer for a `#` link being typed: their name (label or
-/// slug) and title, in document order, those starting with `prefix` first.
-pub fn anchor_suggestions(doc: &Document, prefix: &str) -> Vec<(String, String)> {
-    let prefix = prefix.to_lowercase();
-    let titles: std::collections::HashMap<usize, String> = doc
-        .blocks
-        .iter()
-        .filter_map(|b| match &b.kind {
-            BlockKind::Heading { content, .. } => Some((b.span.start, plain_text(content))),
-            _ => None,
-        })
-        .collect();
-    let mut found: Vec<(bool, String, String)> = heading_ids(doc)
-        .into_iter()
-        .filter_map(|(start, name)| {
-            let title = titles.get(&start).cloned().unwrap_or_default();
-            let (n, t) = (name.to_lowercase(), title.to_lowercase());
-            if n.starts_with(&prefix) || t.starts_with(&prefix) {
-                Some((false, name, title))
-            } else if n.contains(&prefix) || t.contains(&prefix) {
-                Some((true, name, title))
-            } else {
-                None
-            }
-        })
-        .collect();
-    // Stable: document order within each kind of match.
-    found.sort_by_key(|f| f.0);
-    found.into_iter().map(|(_, n, t)| (n, t)).collect()
-}
-
-/// An id for each top-level heading, by where it starts: its label, or else
-/// its slug, so `#anchor` links reach it in HTML.
-pub fn heading_ids(doc: &Document) -> Vec<(usize, String)> {
-    let slugs = slugs(doc);
-    let mut slugs = slugs.into_iter();
-    doc.blocks
-        .iter()
-        .filter_map(|b| match &b.kind {
-            BlockKind::Heading { label, .. } => {
-                let (start, slug) = slugs.next()?;
-                Some((start, label.clone().unwrap_or(slug)))
-            }
-            _ => None,
-        })
-        .filter(|(_, id)| !id.is_empty())
-        .collect()
-}
-
-/// Each top-level heading's slug, made unique as GitHub does.
-pub(crate) fn slugs(doc: &Document) -> Vec<(usize, String)> {
-    let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    doc.blocks
-        .iter()
-        .filter_map(|b| match &b.kind {
-            BlockKind::Heading { content, .. } => {
-                let base = slug(&plain_text(content));
-                let n = seen.entry(base.clone()).or_insert(0);
-                let slug = if *n == 0 { base } else { format!("{base}-{n}") };
-                *n += 1;
-                Some((b.span.start, slug))
-            }
-            _ => None,
-        })
-        .collect()
-}
-
-/// A heading's text as GitHub makes it an anchor: lower case, spaces as
-/// hyphens, punctuation dropped.
-pub fn slug(text: &str) -> String {
-    text.trim()
-        .chars()
-        .filter_map(|c| match c {
-            ' ' => Some('-'),
-            '-' | '_' => Some(c),
-            c if c.is_alphanumeric() => Some(c),
-            _ => None,
-        })
-        .flat_map(char::to_lowercase)
-        .collect()
+pub fn anchor_names(analysis: &Analysis) -> std::collections::HashSet<String> {
+    let anchors = analysis.semantics().anchors().iter();
+    anchors.flat_map(|a| a.label.iter().chain([&a.slug])).cloned().collect()
 }
 
 /// The entry for the section containing `pos`, if any.
@@ -175,14 +79,14 @@ pub fn file_name(doc: &Document) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::parse;
     use crate::refs::numbering;
 
     #[test]
     fn lists_headings_with_numbers() {
         let src = "---\nnumbering: true\n---\n# Intro {#i}\n\ntext\n\n## The *Plan*\n\n::: note\n# Not here\n:::\n";
-        let doc = parse(src);
-        let o = outline(&doc, &numbering(&doc));
+        let analysis = rinc::analyze(src);
+        let doc = analysis.document();
+        let o = outline(doc, &numbering(&analysis));
         assert_eq!(o.len(), 2);
         assert_eq!(
             o[0],
@@ -195,33 +99,26 @@ mod tests {
     #[test]
     fn links_find_their_heading() {
         let src = "# Intro {#i}\n\n## Next *steps*, now!\n\n## Next steps now\n\n# Größe & Maße\n";
-        let doc = parse(src);
+        let analysis = rinc::analyze(src);
         let at = |s: &str| src.find(s).unwrap();
-        assert_eq!(slug("Next steps, now!"), "next-steps-now");
-        assert_eq!(anchor_target(&doc, "#i"), Some(0));
-        assert_eq!(anchor_target(&doc, "#intro"), Some(0));
-        assert_eq!(anchor_target(&doc, "#next-steps-now"), Some(at("## Next *")));
-        assert_eq!(anchor_target(&doc, "#next-steps-now-1"), Some(at("## Next steps now")));
-        assert_eq!(anchor_target(&doc, "#größe--maße"), Some(at("# Größe")));
-        assert_eq!(anchor_target(&doc, "#missing"), None);
-        assert_eq!(anchor_target(&doc, "intro"), None);
-        let ids: Vec<String> = heading_ids(&doc).into_iter().map(|(_, id)| id).collect();
-        assert_eq!(ids, ["i", "next-steps-now", "next-steps-now-1", "größe--maße"]);
-        let names = anchors(&doc);
+        let target = |name: &str| analysis.semantics().anchor(name).map(|a| a.at);
+        assert_eq!(target("i"), Some(0));
+        assert_eq!(target("intro"), Some(0));
+        assert_eq!(target("next-steps-now"), Some(at("## Next *")));
+        assert_eq!(target("next-steps-now-1"), Some(at("## Next steps now")));
+        assert_eq!(target("größe--maße"), Some(at("# Größe")));
+        assert_eq!(target("missing"), None);
+        let names = anchor_names(&analysis);
         assert!(["i", "intro", "next-steps-now-1"].iter().all(|a| names.contains(*a)) && !names.contains("missing"));
-        assert!(names.iter().all(|a| anchor_target(&doc, &format!("#{a}")).is_some()));
-        let offer = |p: &str| anchor_suggestions(&doc, p).into_iter().map(|(n, _)| n).collect::<Vec<_>>();
-        assert_eq!(offer(""), ["i", "next-steps-now", "next-steps-now-1", "größe--maße"]);
-        assert_eq!(offer("in"), ["i"]);
-        assert_eq!(offer("now"), ["next-steps-now", "next-steps-now-1"]);
-        assert_eq!(anchor_suggestions(&doc, "ma")[0], ("größe--maße".to_owned(), "Größe & Maße".to_owned()));
+        assert!(names.iter().all(|a| target(a).is_some()));
     }
 
     #[test]
     fn finds_the_current_section() {
         let src = "intro\n\n# A\n\nx\n\n# B\n\ny";
-        let doc = parse(src);
-        let o = outline(&doc, &numbering(&doc));
+        let analysis = rinc::analyze(src);
+        let doc = analysis.document();
+        let o = outline(doc, &numbering(&analysis));
         assert_eq!(current(&o, 0), None);
         assert_eq!(current(&o, src.find('x').unwrap()), Some(0));
         assert_eq!(current(&o, src.len()), Some(1));
@@ -229,7 +126,7 @@ mod tests {
 
     #[test]
     fn file_names_from_the_title_or_first_heading() {
-        let name = |src: &str| file_name(&crate::parse(src));
+        let name = |src: &str| file_name(rinc::analyze(src).document());
         assert_eq!(name("---\ntitle: Q3 Report: \"Draft\"\n---\n# Intro"), Some("Q3 Report Draft".into()));
         assert_eq!(name("Text first.\n\n## The *Add-in* / Benchmark\n\n# Later"), Some("The Add-in Benchmark".into()));
         assert_eq!(name("Just text."), None);

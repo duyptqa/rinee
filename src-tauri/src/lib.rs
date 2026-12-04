@@ -31,6 +31,9 @@ struct AppState {
     checked: Mutex<HashMap<String, bool>>,
     /// Recently opened documents, as File > Open Recent lists them.
     recent: Mutex<Vec<String>>,
+    /// The images `save_image` and `import_image` copied beside documents
+    /// and not yet linked: those `remove_asset` may take back.
+    stored: Mutex<std::collections::HashSet<PathBuf>>,
 }
 
 #[derive(Serialize)]
@@ -129,34 +132,74 @@ fn show_in_folder(path: String) -> Result<(), String> {
     tauri_plugin_opener::reveal_item_in_dir(&path).map_err(|e| format!("Cannot show {path}: {e}"))
 }
 
-/// A formula typeset as SVG for the editor, as the PDF sets it: its text in
-/// the `font` the front matter names, found as the PDF finds it beside
-/// `doc_path`. `None` when the PDF sets it as written, as one with errors.
+/// A formula typeset as the PDF sets it, from a formula request's bytes
+/// (`export::FormulaRequest`), its text in the font the request names,
+/// found beside the document; `None` when the PDF sets it as written.
 #[tauri::command]
-async fn render_math(
-    math: String,
-    display: bool,
-    font: Option<String>,
-    doc_path: Option<String>,
-) -> Result<Option<String>, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let family = font.and_then(|name| fonts::remembered(&files::document_root(doc_path.as_deref()), &name));
-        rinee_core::math::to_svg(&math, display, family.as_ref())
+async fn render_math(request: tauri::ipc::Request<'_>) -> Result<Option<String>, String> {
+    let request = rinee_core::export::FormulaRequest::decode(raw(&request)?).map_err(|e| e.to_string())?;
+    on_request_stack(move || {
+        let formula = rinee_core::rinc::math::Standalone::decode(&request.formula).map_err(|e| e.to_string())?;
+        let root = files::document_root(request.context.path());
+        let family = request.font.and_then(|name| fonts::remembered(&root, &name));
+        Ok(rinee_core::math::to_svg(&formula, family.as_ref()))
     })
-    .await
-    .map_err(|e| e.to_string())
+    .await?
 }
 
-/// The PDF of a Rin document, its images found beside `doc_path`, and its
-/// warnings; or its diagnostics, errors first, when it has errors. Each is
-/// one line naming the line of the source it is about.
-fn pdf_of(source: &str, doc_path: Option<&str>) -> Result<(Vec<u8>, Vec<String>), Vec<String>> {
-    let root = files::document_root(doc_path);
-    let source = source.replace("\r\n", "\n").replace('\r', "\n");
-    let doc = rinee_core::parse(&source);
-    let describe = |d: &rinee_core::Diagnostic| rinee_core::diagnostics::describe(&source, d);
-    match rinee_core::pdf::to_pdf_with(&doc, &resources::Beside { root: &root }) {
-        Ok(exported) => Ok((exported.pdf, exported.warnings.iter().map(describe).collect())),
+/// The bytes of a raw request: what the frontend sends as a `Uint8Array`.
+fn raw<'a>(request: &'a tauri::ipc::Request<'_>) -> Result<&'a [u8], String> {
+    match request.body() {
+        tauri::ipc::InvokeBody::Raw(bytes) => Ok(bytes),
+        tauri::ipc::InvokeBody::Json(_) => Err("not a request's bytes".to_owned()),
+    }
+}
+
+/// Runs `f` off the async runtime, on a thread with the stack a request
+/// needs: the deepest frames the wire admits recurse far deeper than a
+/// blocking task's stack allows.
+async fn on_request_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let worker = std::thread::Builder::new()
+            .name("request".to_owned())
+            .stack_size(rinee_core::export::STACK)
+            .spawn(f)
+            .map_err(|e| e.to_string())?;
+        worker.join().map_err(|_| "the request failed".to_owned())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// What an export or a print says, tagged with the revision and the
+/// resource context it was of.
+#[derive(Serialize)]
+struct Exported {
+    session: u64,
+    revision: u64,
+    context: u64,
+    /// Each one line naming the line of the source it is about.
+    warnings: Vec<String>,
+}
+
+/// The PDF of a request's analysis, its images found in the request's
+/// resource context, and what to say of it; or, when it has errors, its
+/// diagnostics, errors first, each one line naming the line of the source
+/// it is about.
+fn pdf_of(request: &rinee_core::export::Request) -> Result<(Vec<u8>, Exported), Vec<String>> {
+    let analysis = rinee_core::rinc::Analysis::decode(&request.analysis).map_err(|e| vec![e.to_string()])?;
+    let root = files::document_root(request.context.path());
+    let describe = |d: &rinee_core::Diagnostic| rinee_core::diagnostics::describe(analysis.text(), d);
+    match rinee_core::pdf::to_pdf_with(&analysis, &resources::Beside { root: &root }) {
+        Ok(exported) => Ok((
+            exported.pdf,
+            Exported {
+                session: request.version.session.0,
+                revision: request.version.revision,
+                context: request.context.id(),
+                warnings: exported.warnings.iter().map(describe).collect(),
+            },
+        )),
         Err(mut diagnostics) => {
             diagnostics.sort_by_key(|d| !d.is_error());
             Err(diagnostics.iter().map(describe).collect())
@@ -164,33 +207,40 @@ fn pdf_of(source: &str, doc_path: Option<&str>) -> Result<(Vec<u8>, Vec<String>)
     }
 }
 
-/// Exports to PDF; returns the warnings, or the diagnostics when the
-/// document has errors (no PDF is written then).
+/// Exports to PDF, from an export request's bytes (`export::Request`);
+/// returns what to say, or the diagnostics when the document has errors
+/// (no PDF is written then).
 #[tauri::command]
-async fn export_pdf(source: String, doc_path: Option<String>, out_path: String) -> Result<Vec<String>, Vec<String>> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let (pdf, warnings) = pdf_of(&source, doc_path.as_deref())?;
-        files::write_atomic(Path::new(&out_path), &pdf).map_err(|e| vec![e])?;
-        Ok(warnings)
+async fn export_pdf(request: tauri::ipc::Request<'_>) -> Result<Exported, Vec<String>> {
+    let request =
+        rinee_core::export::Request::decode(raw(&request).map_err(|e| vec![e])?).map_err(|e| vec![e.to_string()])?;
+    on_request_stack(move || {
+        let rinee_core::export::Target::File(out) = &request.target else {
+            return Err(vec!["not an export to a file".to_owned()]);
+        };
+        let (pdf, exported) = pdf_of(&request)?;
+        files::write_atomic(Path::new(out), &pdf).map_err(|e| vec![e])?;
+        Ok(exported)
     })
     .await
-    .map_err(|e| vec![e.to_string()])?
+    .map_err(|e| vec![e])?
 }
 
-/// Prints the document as its PDF; returns the warnings, or the
-/// diagnostics when the document has errors.
+/// Prints the document as its PDF, from an export request's bytes;
+/// returns what to say, or the diagnostics when the document has errors.
 #[tauri::command]
 async fn print_pdf<R: Runtime>(
     window: tauri::Window<R>,
-    source: String,
-    doc_path: Option<String>,
-    title: String,
-) -> Result<Vec<String>, Vec<String>> {
-    let (pdf, warnings) = tauri::async_runtime::spawn_blocking(move || pdf_of(&source, doc_path.as_deref()))
-        .await
-        .map_err(|e| vec![e.to_string()])??;
+    request: tauri::ipc::Request<'_>,
+) -> Result<Exported, Vec<String>> {
+    let request =
+        rinee_core::export::Request::decode(raw(&request).map_err(|e| vec![e])?).map_err(|e| vec![e.to_string()])?;
+    let rinee_core::export::Target::Print(title) = request.target.clone() else {
+        return Err(vec!["not a print".to_owned()]);
+    };
+    let (pdf, exported) = on_request_stack(move || pdf_of(&request)).await.map_err(|e| vec![e])??;
     print::print(&window, pdf, title).map_err(|e| vec![e])?;
-    Ok(warnings)
+    Ok(exported)
 }
 
 #[tauri::command]
@@ -202,18 +252,55 @@ async fn image_src(doc_path: Option<String>, url: String) -> Result<String, Stri
 
 /// Stores a pasted image next to the document; returns the path to link.
 #[tauri::command]
-async fn save_image(doc_path: String, name: String, data_url: String) -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(move || files::save_image_data(&doc_path, &name, &data_url))
+async fn save_image(
+    state: State<'_, AppState>,
+    doc_path: String,
+    name: String,
+    data_url: String,
+) -> Result<String, String> {
+    let root = files::document_root(Some(&doc_path));
+    let path = tauri::async_runtime::spawn_blocking(move || files::save_image_data(&doc_path, &name, &data_url))
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())??;
+    state.stored.lock().unwrap().insert(root.join(&path));
+    Ok(path)
 }
 
-/// Makes a dropped image file linkable from the document; returns the path.
+/// Makes a dropped image file linkable from the document; returns its path
+/// and whether it was copied.
 #[tauri::command]
-async fn import_image(doc_path: String, path: String) -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(move || files::import_image(&doc_path, Path::new(&path)))
+async fn import_image(state: State<'_, AppState>, doc_path: String, path: String) -> Result<files::Imported, String> {
+    let root = files::document_root(Some(&doc_path));
+    let imported = tauri::async_runtime::spawn_blocking(move || files::import_image(&doc_path, Path::new(&path)))
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())??;
+    if imported.copied {
+        state.stored.lock().unwrap().insert(root.join(&imported.path));
+    }
+    Ok(imported)
+}
+
+/// Removes an image `save_image` or `import_image` copied beside the
+/// document, by the path it returned; no other file, and that one once.
+#[tauri::command]
+fn remove_asset(state: State<'_, AppState>, doc_path: String, path: String) -> Result<(), String> {
+    let file = files::document_root(Some(&doc_path)).join(&path);
+    if !state.stored.lock().unwrap().remove(&file) {
+        return Err(format!("{path} is not an image rinee stored"));
+    }
+    std::fs::remove_file(&file).map_err(|e| format!("Cannot remove {}: {e}", file.display()))
+}
+
+/// Keeps the images `save_image` or `import_image` copied beside the
+/// document, by the paths they returned, now that they are linked:
+/// `remove_asset` no longer takes them.
+#[tauri::command]
+fn keep_assets(state: State<'_, AppState>, doc_path: String, paths: Vec<String>) {
+    let root = files::document_root(Some(&doc_path));
+    let mut stored = state.stored.lock().unwrap();
+    for path in paths {
+        stored.remove(&root.join(path));
+    }
 }
 
 /// Where the app keeps its own files, when not the platform's app data
@@ -617,6 +704,8 @@ fn handlers<R: Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + Syn
         image_src,
         save_image,
         import_image,
+        remove_asset,
+        keep_assets,
         save_recovery,
         custom_css,
         open_custom_css,

@@ -7,7 +7,8 @@ use std::rc::Rc;
 
 use leptos::prelude::*;
 use leptos::task::spawn_local;
-use rinee_core::Color;
+
+use rinee_core::export::{Request, Target};
 use rinee_core::find::FindOptions;
 use serde::Serialize;
 
@@ -853,7 +854,7 @@ fn close_folder_search(ui: Ui, hit: Option<Hit>) {
             let ed = ed.borrow();
             let text = ed.text();
             let line_start: usize = text.split_inclusive('\n').take(hit.line.saturating_sub(1)).map(str::len).sum();
-            let matches = rinee_core::find::find_all(text, &query, FindOptions::default());
+            let matches = rinee_core::find::find_all(&text, &query, FindOptions::default());
             matches.into_iter().find(|m| m.start >= line_start)
         };
         if let Some(m) = found {
@@ -962,7 +963,7 @@ async fn save(save_as: bool) -> bool {
     let Some(ed) = editor() else { return false };
     let (text, current) = {
         let ed = ed.borrow();
-        (ed.text().to_owned(), ed.path().map(str::to_owned))
+        (ed.text(), ed.path().map(str::to_owned))
     };
     let path = match current.clone().filter(|_| !save_as) {
         Some(p) => p,
@@ -1066,7 +1067,7 @@ fn current_default_name(ext: &str) -> String {
             _ => format!("{p}{ext}"),
         },
         None => {
-            let name = rinee_core::outline::file_name(&rinee_core::parse(ed.text()));
+            let name = rinee_core::outline::file_name(ed.state().analysis().document());
             format!("{}{ext}", name.as_deref().unwrap_or("Untitled"))
         }
     }
@@ -1105,7 +1106,7 @@ async fn save_recovery(last: Rc<RefCell<String>>) {
     let Some(ed) = editor() else { return };
     let (dirty, text, path) = {
         let ed = ed.borrow();
-        (ed.is_dirty(), ed.text().to_owned(), ed.path().map(str::to_owned))
+        (ed.is_dirty(), ed.text(), ed.path().map(str::to_owned))
     };
     if !dirty || *last.borrow() == text {
         return;
@@ -1195,14 +1196,53 @@ thread_local! {
     static LAST_EXPORT: RefCell<Option<(Option<String>, String)>> = const { RefCell::new(None) };
 }
 
+/// What the backend says of an export or a print, tagged with the
+/// revision and the resource context it was of.
+#[derive(serde::Deserialize)]
+struct Exported {
+    session: u64,
+    revision: u64,
+    context: u64,
+    warnings: Vec<String>,
+}
+
+impl Exported {
+    /// Its warnings, if it was of the revision the editor shows now, in
+    /// its present resource context: of another, the lines they name may
+    /// hold other text.
+    fn warnings_for(self, ed: &Editor) -> Vec<String> {
+        let version = ed.state().version();
+        let now = (version.session.0, version.revision, ed.resources().id());
+        if (self.session, self.revision, self.context) == now { self.warnings } else { Vec::new() }
+    }
+}
+
+/// The request exporting this revision to `target`, or, when the document
+/// has errors, `None` once the first is selected and said.
+fn export_request(ui: Ui, ed: &Rc<RefCell<Editor>>, target: Target) -> Option<Vec<u8>> {
+    let mut ed = ed.borrow_mut();
+    match ed.exportable() {
+        Ok(state) => {
+            let context = ed.resources();
+            let request = Request { version: state.version(), context, target, analysis: state.analysis().encode() };
+            Some(request.encode())
+        }
+        Err(first) => {
+            flash(ui, format!("Fix the errors first: {first}"));
+            None
+        }
+    }
+}
+
 /// Exports to PDF, asking where unless `again` and this document was
-/// exported before.
+/// exported before. A document with errors isn't exported: the first is
+/// selected and said.
 async fn export_pdf(ui: Ui, again: bool) {
     let Some(ed) = editor() else { return };
-    let (source, doc_path) = {
-        let ed = ed.borrow();
-        (ed.text().to_owned(), ed.path().map(str::to_owned))
-    };
+    if let Err(first) = ed.borrow_mut().exportable() {
+        return flash(ui, format!("Fix the errors first: {first}"));
+    }
+    let doc_path = ed.borrow().path().map(str::to_owned);
     let previous = LAST_EXPORT.with_borrow(|last| match last {
         Some((doc, out)) if again && *doc == doc_path => Some(out.clone()),
         _ => None,
@@ -1214,23 +1254,19 @@ async fn export_pdf(ui: Ui, again: bool) {
             None => return,
         },
     };
-    #[derive(Serialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Args {
-        source: String,
-        doc_path: Option<String>,
-        out_path: String,
-    }
+    let Some(request) = export_request(ui, &ed, Target::File(out.clone())) else { return };
     ui.busy.set(Some("Exporting PDF…"));
-    let result: Result<Vec<String>, String> =
-        tauri::invoke("export_pdf", &Args { source, doc_path: doc_path.clone(), out_path: out.clone() }).await;
+    let result: Result<Exported, String> = tauri::invoke_bytes("export_pdf", &request).await;
     ui.busy.set(None);
-    if result.is_ok() {
-        LAST_EXPORT.set(Some((doc_path, out.clone())));
-    }
     match result {
-        Ok(warnings) if warnings.is_empty() => flash(ui, format!("Exported {}", file_name(Some(&out)))),
-        Ok(warnings) => flash(ui, format!("Exported with {} warning(s): {}", warnings.len(), warnings.join("; "))),
+        Ok(exported) => {
+            LAST_EXPORT.set(Some((doc_path, out.clone())));
+            let warnings = exported.warnings_for(&ed.borrow());
+            match warnings.as_slice() {
+                [] => flash(ui, format!("Exported {}", file_name(Some(&out)))),
+                _ => flash(ui, format!("Exported with {} warning(s): {}", warnings.len(), warnings.join("; "))),
+            }
+        }
         Err(e) => tauri::show_error("PDF export failed", &e).await,
     }
 }
@@ -1244,27 +1280,22 @@ fn next_diagnostic(ui: Ui) {
     }
 }
 
-/// Prints the document as its PDF export.
+/// Prints the document as its PDF export. A document with errors isn't
+/// printed: the first is selected and said.
 async fn print(ui: Ui) {
     let Some(ed) = editor() else { return };
-    let (source, doc_path) = {
-        let ed = ed.borrow();
-        (ed.text().to_owned(), ed.path().map(str::to_owned))
-    };
-    #[derive(Serialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Args {
-        source: String,
-        doc_path: Option<String>,
-        title: String,
-    }
-    let title = file_name(doc_path.as_deref());
+    let title = file_name(ed.borrow().path());
+    let Some(request) = export_request(ui, &ed, Target::Print(title)) else { return };
     ui.busy.set(Some("Preparing to print…"));
-    let result: Result<Vec<String>, String> = tauri::invoke("print_pdf", &Args { source, doc_path, title }).await;
+    let result: Result<Exported, String> = tauri::invoke_bytes("print_pdf", &request).await;
     ui.busy.set(None);
     match result {
-        Ok(warnings) if warnings.is_empty() => {}
-        Ok(warnings) => flash(ui, format!("Printing with {} warning(s): {}", warnings.len(), warnings.join("; "))),
+        Ok(exported) => {
+            let warnings = exported.warnings_for(&ed.borrow());
+            if !warnings.is_empty() {
+                flash(ui, format!("Printing with {} warning(s): {}", warnings.len(), warnings.join("; ")));
+            }
+        }
         Err(e) => tauri::show_error("Cannot print", &e).await,
     }
 }
@@ -1290,8 +1321,12 @@ async fn add_images(ui: Ui, images: Vec<ImageSource>) {
             return;
         }
     }
-    let Some(doc_path) = ed.borrow().path().map(str::to_owned) else { return };
+    // The images are stored beside the file and linked relative to it.
+    let context = ed.borrow().resources();
+    let Some(doc_path) = context.path().map(str::to_owned) else { return };
     let mut paths = Vec::new();
+    // The images copied beside the document, to take back if it moves.
+    let mut copies = Vec::new();
     for image in images {
         let result = match image {
             ImageSource::File(file) => match dom::data_url(&file).await {
@@ -1303,7 +1338,9 @@ async fn add_images(ui: Ui, images: Vec<ImageSource>) {
                         name: String,
                         data_url: String,
                     }
-                    tauri::invoke("save_image", &Args { doc_path: &doc_path, name: file.name(), data_url }).await
+                    tauri::invoke("save_image", &Args { doc_path: &doc_path, name: file.name(), data_url })
+                        .await
+                        .map(|p: String| (p, true))
                 }
                 Err(e) => Err(e),
             },
@@ -1314,15 +1351,50 @@ async fn add_images(ui: Ui, images: Vec<ImageSource>) {
                     doc_path: &'a str,
                     path: String,
                 }
-                tauri::invoke("import_image", &Args { doc_path: &doc_path, path }).await
+                #[derive(serde::Deserialize)]
+                struct Imported {
+                    path: String,
+                    copied: bool,
+                }
+                tauri::invoke("import_image", &Args { doc_path: &doc_path, path })
+                    .await
+                    .map(|i: Imported| (i.path, i.copied))
             }
         };
         match result {
-            Ok(p) => paths.push(p),
+            Ok((p, copied)) => {
+                if copied {
+                    copies.push(p.clone());
+                }
+                paths.push(p);
+            }
             Err(e) => flash(ui, e),
         }
     }
+    if ed.borrow().resources() != context {
+        // Their links would be relative to where the document was: the
+        // copies stored there go, so adding them again makes no second one.
+        for path in copies {
+            #[derive(Serialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Args<'a> {
+                doc_path: &'a str,
+                path: String,
+            }
+            let _: Result<(), String> = tauri::invoke("remove_asset", &Args { doc_path: &doc_path, path }).await;
+        }
+        return flash(ui, "The document moved while its images were stored: add them again".to_owned());
+    }
     ed.borrow_mut().insert_images(&paths);
+    if !copies.is_empty() {
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Args<'a> {
+            doc_path: &'a str,
+            paths: Vec<String>,
+        }
+        let _: Result<(), String> = tauri::invoke("keep_assets", &Args { doc_path: &doc_path, paths: copies }).await;
+    }
 }
 
 /// Files dropped on the window: images are linked where they land, a
@@ -1471,9 +1543,9 @@ fn on_menu(ui: Ui, id: &str) {
                 "table_row_above" => TableOp::RowAbove,
                 "table_row_below" => TableOp::RowBelow,
                 "table_delete_row" => TableOp::DeleteRow,
-                "table_align_left" => TableOp::Align(rinee_core::ast::Align::None),
-                "table_align_center" => TableOp::Align(rinee_core::ast::Align::Center),
-                "table_align_right" => TableOp::Align(rinee_core::ast::Align::Right),
+                "table_align_left" => TableOp::Align(rinee_core::rinc::ast::Align::Left),
+                "table_align_center" => TableOp::Align(rinee_core::rinc::ast::Align::Center),
+                "table_align_right" => TableOp::Align(rinee_core::rinc::ast::Align::Right),
                 _ => return,
             };
             if !ed.borrow_mut().table_edit(op) {
@@ -1692,12 +1764,18 @@ pub fn App() -> impl IntoView {
         });
     });
     apply_zoom(saved_zoom());
-    // Only changes to the headings or the current section redraw the outline.
-    let outline = Memo::new(move |_| ui.status.with(|s| s.outline.clone()));
+    // Only changes to the headings redraw the outline: an entry is drawn
+    // from its level, number and title, and its places are read from the
+    // status when it is clicked or dropped, so they are those of the text
+    // the editor has then.
+    let outline = Memo::new(move |_| {
+        ui.status.with(|s| s.outline.iter().map(|h| (h.level, h.number.clone(), h.title.clone())).collect::<Vec<_>>())
+    });
+    let heading = move |i: usize| ui.status.with_untracked(|s| s.outline.get(i).cloned());
     // Dragging an outline entry, with the mouse rather than HTML drag and
     // drop, which the window's file drop takes over on Windows: the section
-    // dragged and where the press began, and where it would land: before
-    // that heading, or at the end (`Some(None)`).
+    // dragged (its index) and where the press began, and where it would
+    // land: before that entry, or at the end (`Some(None)`).
     let dragging = RwSignal::new(None::<(usize, f64)>);
     let drop_at = RwSignal::new(None::<Option<usize>>);
     let _drag_move = window_event_listener(leptos::ev::mousemove, move |ev| {
@@ -1707,7 +1785,7 @@ pub fn App() -> impl IntoView {
         }
         let under = document().element_from_point(ev.client_x() as f32, ev.client_y() as f32);
         let target = under.and_then(|el| el.closest(".outline-item, .outline-end").ok().flatten());
-        drop_at.set(target.map(|el| el.get_attribute("data-start").and_then(|s| s.parse().ok())));
+        drop_at.set(target.map(|el| el.get_attribute("data-index").and_then(|s| s.parse().ok())));
     });
     let _drag_end = window_event_listener(leptos::ev::mouseup, move |_| {
         let (Some((from, _)), Some(to)) = (dragging.get_untracked(), drop_at.get_untracked()) else {
@@ -1716,8 +1794,16 @@ pub fn App() -> impl IntoView {
         };
         dragging.set(None);
         drop_at.set(None);
+        let Some(from) = heading(from) else { return };
+        let to = match to {
+            Some(i) => match heading(i) {
+                Some(h) => Some(h.start),
+                None => return,
+            },
+            None => None,
+        };
         if let Some(ed) = editor() {
-            ed.borrow_mut().move_section_to(from, to);
+            ed.borrow_mut().move_section_to(from.start, to);
         }
     });
     // The sidebars' widths, and the edge being dragged: that sidebar's
@@ -2018,7 +2104,7 @@ pub fn App() -> impl IntoView {
 
     let hex = RwSignal::new(String::new());
     let background = RwSignal::new(false);
-    let apply_color = move |value: String| match Color::parse(&value) {
+    let apply_color = move |value: String| match rinee_core::color::parse(&value) {
         Some(c) => {
             if let Some(ed) = editor() {
                 ed.borrow_mut().color(c, background.get_untracked());
@@ -2065,27 +2151,29 @@ pub fn App() -> impl IntoView {
                             entries
                                 .into_iter()
                                 .enumerate()
-                                .map(|(i, e)| {
-                                    let pos = e.text_start;
-                                    let start = e.start;
-                                    let title = e.title.clone();
-                                    let indent = format!("padding-left:{}px", 10 + 14 * (usize::from(e.level).max(1) - 1));
+                                .map(|(i, (level, number, title))| {
+                                    let indent = format!("padding-left:{}px", 10 + 14 * (usize::from(level).max(1) - 1));
+                                    let tip = title.clone();
                                     view! {
-                                        <button class="outline-item" style=indent title=title data-start=start
+                                        <button class="outline-item" style=indent title=tip data-index=i
                                             class:current=move || section.get() == Some(i)
                                             aria-current=move || (section.get() == Some(i)).then_some("location")
                                             // As in the Files panel: Tab's one stop, the current section
                                             // (or the first, above them all).
                                             tabindex=move || if section.get().unwrap_or(0) == i { "0" } else { "-1" }
-                                            class:drop-before=move || drop_at.get() == Some(Some(start))
+                                            class:drop-before=move || drop_at.get() == Some(Some(i))
                                             on:mousedown=move |ev| {
                                                 ev.prevent_default();
-                                                dragging.set(Some((start, f64::from(ev.client_y()))));
+                                                dragging.set(Some((i, f64::from(ev.client_y()))));
                                             }
                                             // A drag is not a click.
-                                            on:click=move |_| if drop_at.get_untracked().is_none() && let Some(ed) = editor() { ed.borrow_mut().go_to(pos) }>
-                                            {e.number.map(|n| view! { <span class="outline-num">{n}</span> })}
-                                            {e.title}
+                                            on:click=move |_| {
+                                                if drop_at.get_untracked().is_none() && let (Some(ed), Some(h)) = (editor(), heading(i)) {
+                                                    ed.borrow_mut().go_to_anchor(h.text_start);
+                                                }
+                                            }>
+                                            {number.map(|n| view! { <span class="outline-num">{n}</span> })}
+                                            {title}
                                         </button>
                                     }
                                 })
@@ -2529,7 +2617,7 @@ pub mod testing {
     use super::editor;
 
     pub fn text() -> String {
-        editor().map(|e| e.borrow().text().to_owned()).unwrap_or_default()
+        editor().map(|e| e.borrow().text()).unwrap_or_default()
     }
 
     pub fn load(text: &str) {
