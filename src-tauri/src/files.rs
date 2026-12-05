@@ -1,14 +1,14 @@
 //! Reading and writing documents and loading images for the editor.
 
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 /// Documents larger than this are not opened: no hand-written document is
 /// near it, and the editor would hang on one.
 const MAX_DOCUMENT_BYTES: u64 = 20 * 1024 * 1024;
 
-/// Images larger than this are not shown inline in the editor.
+/// Images larger than this are neither shown nor exported.
 const MAX_IMAGE_BYTES: u64 = 25 * 1024 * 1024;
 
 /// Whether `path` names a Rin document, the only kind rinee opens and
@@ -196,16 +196,21 @@ pub fn modified_ms(path: &Path) -> Option<u64> {
     Some(t.duration_since(std::time::UNIX_EPOCH).ok()?.as_millis() as u64)
 }
 
-/// Writes a file atomically: a crash mid-write never leaves it truncated.
-/// A file made read-only is left alone, and one replaced keeps its
-/// permissions. Through a symbolic link it writes the file linked to, and
-/// the link stays.
-pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+/// Writes a document the user saves, as [`write_atomic`] does, but through
+/// a symbolic link: the file linked to is written, and the link stays.
+pub fn write_document(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let linked = fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink());
     let target = if linked { fs::canonicalize(path).ok() } else { None };
-    let path = target.as_deref().unwrap_or(path);
+    write_atomic(target.as_deref().unwrap_or(path), bytes)
+}
+
+/// Writes a file atomically: a crash mid-write never leaves it truncated.
+/// A file made read-only is left alone, and one replaced keeps its
+/// permissions. A symbolic link in its place is replaced, not written
+/// through, so a link planted where a file is exported can't redirect it.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let name = path.file_name().ok_or("Invalid file name")?.to_string_lossy();
-    let old = fs::metadata(path).ok();
+    let old = fs::symlink_metadata(path).ok().filter(|m| !m.file_type().is_symlink());
     if old.as_ref().is_some_and(|m| m.permissions().readonly()) {
         return Err(format!("Cannot save {}: the file is read-only. Save As saves a copy.", path.display()));
     }
@@ -218,16 +223,16 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     };
     let mut tmp = None;
     let result = (|| {
-        let (made, mut f) = match new_beside(path, &name) {
+        let (made, mut f) = match new_beside(path, &name, old.is_some()) {
             Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && old.is_some() => return in_place(),
             made => made?,
         };
         let made = tmp.insert(made);
-        f.write_all(bytes)?;
-        f.sync_all()?;
         if let Some(old) = &old {
             fs::set_permissions(&*made, old.permissions())?;
         }
+        f.write_all(bytes)?;
+        f.sync_all()?;
         fs::rename(&*made, path)
     })();
     result.map_err(|e| {
@@ -241,16 +246,26 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
 /// A new, hidden file beside `path`, whose name is `name`, for its next
 /// contents. Its name can't be foreseen, and it must not exist yet, so
 /// nothing put there before, such as a link to another file, is written
-/// through.
-fn new_beside(path: &Path, name: &str) -> std::io::Result<(PathBuf, fs::File)> {
+/// through. One `replacing` a file is made readable by its owner alone,
+/// until it takes that file's permissions, so nobody can open it who
+/// couldn't open the file.
+fn new_beside(path: &Path, name: &str, replacing: bool) -> std::io::Result<(PathBuf, fs::File)> {
     use std::hash::{BuildHasher, Hasher};
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    if replacing {
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    }
+    #[cfg(not(unix))]
+    let _ = replacing;
     let mut taken = None;
     for attempt in 0..16u32 {
         // Seeded at random for each process, and differently each time.
         let mut h = std::collections::hash_map::RandomState::new().build_hasher();
         h.write_u32(attempt);
         let tmp = path.with_file_name(format!(".{name}.{:016x}.rinee-tmp", h.finish()));
-        match fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+        match options.open(&tmp) {
             Ok(f) => return Ok((tmp, f)),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => taken = Some(e),
             Err(e) => return Err(e),
@@ -261,34 +276,85 @@ fn new_beside(path: &Path, name: &str) -> std::io::Result<(PathBuf, fs::File)> {
 
 /// The folder relative paths in a document resolve against.
 pub fn document_root(doc_path: Option<&str>) -> PathBuf {
-    doc_path
-        .map(Path::new)
-        .and_then(Path::parent)
-        .filter(|p| !p.as_os_str().is_empty())
+    document_folder(doc_path)
         .map(Path::to_path_buf)
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| std::env::temp_dir()))
 }
 
-/// A URL the webview can display for an image referenced by a document:
-/// web URLs pass through, local files become data URLs.
+/// The folder a saved document is in; one not saved has none of its own.
+pub fn document_folder(doc_path: Option<&str>) -> Option<&Path> {
+    doc_path.map(Path::new).and_then(Path::parent).filter(|p| !p.as_os_str().is_empty())
+}
+
+/// A data URL the webview can display for an image file of the document's
+/// own; images from the web are not fetched. A document not saved yet has
+/// no files of its own.
 pub fn image_src(doc_path: Option<&str>, url: &str) -> Result<String, String> {
-    if url.starts_with("http://") || url.starts_with("https://") || url.starts_with("data:") {
-        return Ok(url.to_owned());
+    let root = document_folder(doc_path).ok_or_else(|| format!("{url}: save the document to show its images"))?;
+    // Its type by the name the document gives it, which a link keeps.
+    let mime = mime_for(Path::new(&rinee_core::rin::local_path(url)))
+        .ok_or_else(|| format!("{url} is not a supported image"))?;
+    let path = own_file(root, url)?;
+    Ok(format!("data:{mime};base64,{}", base64(&read_image(&path)?)))
+}
+
+/// The bytes of the image file `path`, read no further than
+/// [`MAX_IMAGE_BYTES`]: an error if it holds more.
+pub fn read_image(path: &Path) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    fs::File::open(path)
+        .and_then(|f| f.take(MAX_IMAGE_BYTES + 1).read_to_end(&mut bytes))
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if bytes.len() as u64 > MAX_IMAGE_BYTES {
+        return Err(format!("{} is too large", path.display()));
     }
-    let local = url.strip_prefix("file://").unwrap_or(url);
-    let local = percent_decode(local);
-    let path = Path::new(&local);
-    let path = if path.is_absolute() { path.to_path_buf() } else { document_root(doc_path).join(path) };
-    let meta = fs::metadata(&path).map_err(|e| match e.kind() {
-        std::io::ErrorKind::NotFound => format!("{} was not found", path.display()),
-        _ => format!("{}: {e}", path.display()),
-    })?;
-    if meta.len() > MAX_IMAGE_BYTES {
-        return Err(format!("{} is too large to preview", path.display()));
+    Ok(bytes)
+}
+
+/// The file of its own that a document in `root` names by the local
+/// address `url` (see [`rinee_core::rin::own_path`]). Its links are read
+/// one at a time and none is followed out of the folder: one that leads
+/// out of it, or names an absolute path, a drive or a share, is refused
+/// before anything there is touched, as is anything but a file.
+pub fn own_file(root: &Path, url: &str) -> Result<PathBuf, String> {
+    use std::path::Component;
+    let outside = || format!("{url} is not a file in the document's folder");
+    let rel = rinee_core::rin::own_path(url).ok_or_else(outside)?;
+    let shown = root.join(&rel);
+    let root = fs::canonicalize(root).map_err(|e| format!("{}: {e}", root.display()))?;
+    let parts = |p: &Path| p.components().rev().map(|c| PathBuf::from(c.as_os_str())).collect::<Vec<_>>();
+    // What is left to walk, its next part last.
+    let mut left = parts(Path::new(&rel));
+    let mut path = root.clone();
+    let mut links = 0;
+    while let Some(part) = left.pop() {
+        match part.components().next() {
+            Some(Component::Normal(name)) => path.push(name),
+            Some(Component::ParentDir) => _ = path.pop(),
+            Some(Component::CurDir) | None => continue,
+            Some(Component::RootDir | Component::Prefix(_)) => return Err(outside()),
+        }
+        if !path.starts_with(&root) {
+            return Err(outside());
+        }
+        let meta = fs::symlink_metadata(&path).map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => format!("{} was not found", shown.display()),
+            _ => format!("{}: {e}", shown.display()),
+        })?;
+        if meta.file_type().is_symlink() {
+            links += 1;
+            let target = fs::read_link(&path).map_err(|e| format!("{}: {e}", shown.display()))?;
+            if links > 32 || target.has_root() || target.components().any(|c| matches!(c, Component::Prefix(_))) {
+                return Err(outside());
+            }
+            path.pop();
+            left.extend(parts(&target));
+        }
     }
-    let mime = mime_for(&path).ok_or_else(|| format!("{} is not a supported image", path.display()))?;
-    let bytes = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-    Ok(format!("data:{mime};base64,{}", base64(&bytes)))
+    if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
+        return Err(outside());
+    }
+    Ok(path)
 }
 
 /// Where pasted and dropped images are stored, next to the document.
@@ -327,7 +393,11 @@ pub fn import_image(doc_path: &str, src: &Path) -> Result<Imported, String> {
     }
     let root = document_root(Some(doc_path));
     let canonical = |p: &Path| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-    if let Ok(rel) = canonical(src).strip_prefix(canonical(&root)) {
+    // One already in the folder is linked in place, if Rin can name it
+    // there: a name with `:` (a `/` in the Finder) is copied.
+    if let Ok(rel) = canonical(src).strip_prefix(canonical(&root))
+        && rinee_core::rin::own_path(&rinee_core::rin::address(&relative_url(rel))).is_some()
+    {
         return Ok(Imported { path: relative_url(rel), copied: false });
     }
     let meta = fs::metadata(src).map_err(|e| format!("{}: {e}", src.display()))?;
@@ -407,25 +477,6 @@ fn mime_for(path: &Path) -> Option<&'static str> {
         "webp" => "image/webp",
         _ => return None,
     })
-}
-
-fn percent_decode(s: &str) -> String {
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'%'
-            && i + 2 < b.len()
-            && let Some(v) = std::str::from_utf8(&b[i + 1..i + 3]).ok().and_then(|h| u8::from_str_radix(h, 16).ok())
-        {
-            out.push(v);
-            i += 3;
-            continue;
-        }
-        out.push(b[i]);
-        i += 1;
-    }
-    String::from_utf8(out).unwrap_or_else(|_| s.to_owned())
 }
 
 fn base64(data: &[u8]) -> String {
@@ -609,13 +660,17 @@ mod tests {
         fs::remove_dir_all(outside).ok();
     }
 
+    // Windows names can't hold `:`.
+    #[cfg(unix)]
     #[test]
-    fn percent_decoding() {
-        assert_eq!(percent_decode("a%20b%2Fc"), "a b/c");
-        assert_eq!(percent_decode("%E4%B8%96"), "世");
-        assert_eq!(percent_decode("100%"), "100%");
-        assert_eq!(percent_decode("%世界"), "%世界");
-        assert_eq!(percent_decode("%zz"), "%zz");
+    fn an_image_beside_the_document_that_rin_cant_name_is_copied() {
+        let dir = temp_dir("import-colon");
+        fs::write(dir.join("2026:12:05.png"), b"a").unwrap();
+        let doc = dir.join("doc.rin").to_string_lossy().into_owned();
+        let imported = import_image(&doc, &dir.join("2026:12:05.png")).unwrap();
+        assert_eq!(imported, Imported { path: "assets/2026-12-05.png".to_owned(), copied: true });
+        assert!(image_src(Some(&doc), &rinee_core::rin::address(&imported.path)).is_ok());
+        fs::remove_dir_all(dir).ok();
     }
 
     #[test]
@@ -672,17 +727,38 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn atomic_write_goes_through_symbolic_links() {
+    fn a_document_is_written_through_symbolic_links() {
         let d = temp_dir("link");
         fs::create_dir_all(d.join("real")).unwrap();
         let real = d.join("real/notes.rin");
         fs::write(&real, "old").unwrap();
         let link = d.join("notes.rin");
         std::os::unix::fs::symlink("real/notes.rin", &link).unwrap();
-        write_atomic(&link, b"new").unwrap();
+        write_document(&link, b"new").unwrap();
         assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), "the link was replaced");
         assert_eq!(fs::read_to_string(&real).unwrap(), "new");
         assert_eq!(fs::read_dir(d.join("real")).unwrap().count(), 1, "temp file left behind");
+        fs::remove_dir_all(d).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_replaces_a_symbolic_link() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = temp_dir("export-link");
+        fs::create_dir_all(d.join("doc")).unwrap();
+        let other = d.join("authorized_keys");
+        fs::write(&other, "keep").unwrap();
+        fs::set_permissions(&other, fs::Permissions::from_mode(0o444)).unwrap();
+        // Where the export goes, a link planted beside the document.
+        let out = d.join("doc/report.pdf");
+        std::os::unix::fs::symlink("../authorized_keys", &out).unwrap();
+        write_atomic(&out, b"%PDF").unwrap();
+        assert_eq!(fs::read_to_string(&other).unwrap(), "keep");
+        assert!(fs::symlink_metadata(&out).unwrap().is_file(), "the link was kept");
+        assert_eq!(fs::read(&out).unwrap(), b"%PDF");
+        assert_eq!(fs::read_dir(d.join("doc")).unwrap().count(), 1, "temp file left behind");
+        fs::set_permissions(&other, fs::Permissions::from_mode(0o644)).unwrap();
         fs::remove_dir_all(d).ok();
     }
 
@@ -734,6 +810,23 @@ mod tests {
         fs::remove_dir_all(d).ok();
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_private_file_stays_private_while_saved() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = temp_dir("private");
+        let p = d.join("private.rin");
+        fs::write(&p, "old").unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o600)).unwrap();
+        let (tmp, _) = new_beside(&p, "private.rin", true).unwrap();
+        assert_eq!(fs::metadata(&tmp).unwrap().permissions().mode() & 0o777, 0o600);
+        fs::remove_file(tmp).unwrap();
+        write_atomic(&p, b"new").unwrap();
+        assert_eq!(fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(fs::read_to_string(&p).unwrap(), "new");
+        fs::remove_dir_all(d).ok();
+    }
+
     #[test]
     fn images_resolve_relative_to_document() {
         let d = temp_dir("img");
@@ -743,7 +836,72 @@ mod tests {
         assert!(src.starts_with("data:image/svg+xml;base64,"));
         let missing = image_src(doc.to_str(), "missing.png").unwrap_err();
         assert!(missing.ends_with("missing.png was not found"), "{missing}");
-        assert_eq!(image_src(None, "https://x.y/a.png").unwrap(), "https://x.y/a.png");
+        for url in ["https://x.y/a.png", "http://192.168.1.1/a.png"] {
+            assert!(image_src(doc.to_str(), url).is_err(), "{url}");
+        }
+        // Not saved, it has no folder of its own, not even the app's.
+        let unsaved = image_src(None, "my%20pic.svg").unwrap_err();
+        assert!(unsaved.ends_with("save the document to show its images"), "{unsaved}");
+        fs::remove_dir_all(d).ok();
+    }
+
+    #[test]
+    fn images_are_files_in_the_documents_folder() {
+        let d = temp_dir("own");
+        fs::create_dir_all(d.join("doc/assets")).unwrap();
+        fs::write(d.join("secret.png"), "outside").unwrap();
+        fs::write(d.join("doc/assets/a.png"), "inside").unwrap();
+        let root = d.join("doc");
+        assert!(own_file(&root, "assets/a.png").unwrap().ends_with("doc/assets/a.png"));
+        let abs = d.join("secret.png");
+        for url in ["../secret.png", "assets/../../secret.png", abs.to_str().unwrap(), "//host/share/a.png"] {
+            let err = own_file(&root, url).unwrap_err();
+            assert!(err.ends_with("is not a file in the document's folder"), "{url}: {err}");
+            assert!(image_src(root.join("a.rin").to_str(), url).is_err(), "{url}");
+        }
+        fs::remove_dir_all(d).ok();
+    }
+
+    #[test]
+    fn images_are_read_up_to_the_limit() {
+        let d = temp_dir("big-image");
+        let p = d.join("a.png");
+        let f = fs::File::create(&p).unwrap();
+        f.set_len(MAX_IMAGE_BYTES).unwrap();
+        assert_eq!(read_image(&p).unwrap().len() as u64, MAX_IMAGE_BYTES);
+        f.set_len(MAX_IMAGE_BYTES + 1).unwrap();
+        let err = read_image(&p).unwrap_err();
+        assert!(err.ends_with("a.png is too large"), "{err}");
+        assert!(image_src(d.join("doc.rin").to_str(), "a.png").unwrap_err().ends_with("a.png is too large"));
+        fs::remove_dir_all(d).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_out_of_the_documents_folder_are_not_followed() {
+        let d = temp_dir("own-links");
+        fs::create_dir_all(d.join("doc/assets")).unwrap();
+        fs::write(d.join("secret.png"), "outside").unwrap();
+        fs::write(d.join("doc/assets/a.png"), "inside").unwrap();
+        let root = d.join("doc");
+        std::os::unix::fs::symlink("assets/a.png", root.join("in.png")).unwrap();
+        std::os::unix::fs::symlink("../secret.png", root.join("out.png")).unwrap();
+        std::os::unix::fs::symlink("/dev/zero", root.join("zero.png")).unwrap();
+        std::os::unix::fs::symlink("..", root.join("up")).unwrap();
+        assert!(own_file(&root, "in.png").unwrap().ends_with("doc/assets/a.png"));
+        // A link in the folder shows as the type its name says.
+        fs::write(root.join("assets/blob"), "png bytes").unwrap();
+        std::os::unix::fs::symlink("assets/blob", root.join("photo.png")).unwrap();
+        let src = image_src(root.join("a.rin").to_str(), "photo.png").unwrap();
+        assert!(src.starts_with("data:image/png;base64,"), "{src}");
+        // Refused by what the link says, before anything it names is touched.
+        std::os::unix::fs::symlink("//host/share/a.png", root.join("share.png")).unwrap();
+        std::os::unix::fs::symlink("/no/such/folder/a.png", root.join("absolute.png")).unwrap();
+        std::os::unix::fs::symlink("loop.png", root.join("loop.png")).unwrap();
+        for url in ["out.png", "zero.png", "up/secret.png", "assets", "share.png", "absolute.png", "loop.png"] {
+            let err = own_file(&root, url).unwrap_err();
+            assert!(err.ends_with("is not a file in the document's folder"), "{url}: {err}");
+        }
         fs::remove_dir_all(d).ok();
     }
 }

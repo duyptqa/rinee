@@ -17,8 +17,14 @@ use crate::{Diagnostic, MAX_NESTING};
 
 /// The inlines made of `segments` of `src`, and what is wrong in them.
 pub(crate) fn parse(src: &str, segments: &[Span]) -> (Vec<Inline>, Vec<Diagnostic>) {
+    parse_in(src, segments, false)
+}
+
+/// `parse`, for the text of a `@format(…)` if `formatted`.
+pub(crate) fn parse_in(src: &str, segments: &[Span], formatted: bool) -> (Vec<Inline>, Vec<Diagnostic>) {
     let text = segments.iter().map(|s| &src[s.clone()]).collect::<Vec<_>>().join("\n");
-    let (mut inlines, mut diagnostics) = Parser { v: &text, toks: Vec::new(), diagnostics: Vec::new() }.run();
+    let parser = Parser { v: &text, toks: Vec::new(), diagnostics: Vec::new(), formatted };
+    let (mut inlines, mut diagnostics) = parser.run();
     too_deep_as_text(&mut inlines, &text, &mut diagnostics);
     let map = Mapper::new(segments);
     inlines.iter_mut().for_each(|i| map.inline(i));
@@ -280,6 +286,8 @@ struct Parser<'a> {
     toks: Vec<Tok>,
     /// What is wrong, at places in `v`.
     diagnostics: Vec<Diagnostic>,
+    /// Whether `v` is the text of a `@format(…)`.
+    formatted: bool,
 }
 
 /// Bytes that may start something other than text.
@@ -557,7 +565,11 @@ impl Parser<'_> {
     /// `@cite(…)`, from `i`, its `(` at `open`: sources separated by `;`,
     /// each with its `key=value`s after a `,`.
     fn citation(&mut self, i: usize, open: usize) -> usize {
-        let parsed = crate::args::parse(self.v, open, true);
+        // A citation in a `@format(…)`'s text is an error wherever it is:
+        // what it adds is read as already nested as deep as allowed, so it
+        // holds no `@format(…)` and text and arguments don't nest in turn.
+        let depth = if self.formatted { MAX_NESTING } else { 0 };
+        let parsed = crate::args::parse_in(self.v, open, true, depth);
         self.diagnostics.extend(parsed.diagnostics);
         let Some(end) = parsed.end else {
             self.diagnostics.push(Diagnostic::error(i..open + 1, "`@cite(` isn't closed").help("end it with `)`"));
