@@ -863,7 +863,8 @@ impl<'a, 'd> Parser<'a, 'd> {
 
     /// The least to parse again for the group starting at byte `g`, `path`'s
     /// last: the expression holding it and a token before it, or, when the
-    /// group begins it, its row or chain from the part before.
+    /// group begins it, its row or chain from the part before, or its
+    /// argument, which a `(`, `,` or `;` before it doesn't change.
     fn region(&self, path: &Path, g: usize) -> Region {
         for i in (1..path.len()).rev() {
             let (e, slot) = path[i];
@@ -876,6 +877,7 @@ impl<'a, 'd> Parser<'a, 'd> {
             match (slot, &path[i - 1].0.kind) {
                 (Slot::Operand(Some(k)), ExprKind::Infix { .. }) => return Region::Row(i, k),
                 (Slot::Item(j), ExprKind::Juxt(_)) if j > 0 => return Region::Chain(i, j),
+                (Slot::Cell, _) => return Region::Slot(i),
                 _ => {}
             }
         }
