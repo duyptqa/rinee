@@ -181,7 +181,7 @@ fn lower_checked(analysis: &Analysis, res: &dyn PdfResources) -> (pdf::Document,
     let slugs = analysis.semantics().anchors().iter().map(|a| (a.at, a.slug.clone())).collect();
     let quotes = Quotes::for_lang(fm.and_then(|f| f.get("lang")).unwrap_or(""));
     let quoter = RefCell::new(Quoter::new(quotes));
-    let em = font_size.unwrap_or(11.0);
+    let em = em(analysis);
     let diagnostics = RefCell::default();
     let bibliography = crate::cite::bibliography(analysis);
     let depth = cell::Cell::new(0);
@@ -230,6 +230,11 @@ fn lower_checked(analysis: &Analysis, res: &dyn PdfResources) -> (pdf::Document,
 /// The anchor of a source's entry in the list: a name no label can have.
 fn source_anchor(id: &str) -> String {
     format!("@{id}")
+}
+
+/// The body text's size in points, which `em` sizes are measured in.
+pub(crate) fn em(analysis: &Analysis) -> f32 {
+    analysis.semantics().settings().font_size.unwrap_or(11.0)
 }
 
 /// An image's `width` or `height`: a number and its unit, `%` of the
