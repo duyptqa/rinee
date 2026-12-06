@@ -164,6 +164,9 @@ fn needless_groups_are_found_in_time_in_proportion_to_the_formula() {
         ("nested", vec![deep.as_str(); n / MAX_NESTING].join(" + "), Mode::Inline, n),
         ("nested side by side", deep.repeat(n / MAX_NESTING), Mode::Inline, n),
         ("mixed", vec![mixed; n / 10].join(" + "), Mode::Inline, n / 10 * 8),
+        ("arguments", format!("@mat({})", vec!["@(a)"; n].join(", ")), Mode::Inline, n),
+        ("arguments after an operator", format!("x + @vec({})", vec!["@(a)"; n].join(", ")), Mode::Inline, n),
+        ("rows starting with groups", format!("@mat({})", vec!["@(a) b"; n].join("; ")), Mode::Inline, n),
     ];
     for (name, src, mode, needless) in cases {
         let start = Instant::now();
