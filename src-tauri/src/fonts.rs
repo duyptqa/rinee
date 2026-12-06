@@ -3,6 +3,7 @@
 //! among the fonts installed on this computer.
 
 use std::collections::HashMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
@@ -43,11 +44,24 @@ fn squash(name: &str) -> String {
     name.chars().filter(char::is_ascii_alphanumeric).map(|c| c.to_ascii_lowercase()).collect()
 }
 
+/// The most bytes of a font read: more than the largest installed, Apple
+/// Color Emoji at 190 MB.
+const MAX_FONT_BYTES: u64 = 256 << 20;
+
 /// The files at `paths`, read one at a time as they are needed: only
 /// files, so a font linked to a device such as /dev/zero, or a pipe, beside
-/// a document isn't read without end.
+/// a document isn't read without end, and none larger than
+/// [`MAX_FONT_BYTES`].
 fn read(paths: impl IntoIterator<Item = PathBuf>) -> impl Iterator<Item = Arc<Vec<u8>>> {
-    paths.into_iter().filter(|p| p.is_file()).filter_map(|p| std::fs::read(p).ok()).map(Arc::new)
+    paths
+        .into_iter()
+        .filter(|p| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() <= MAX_FONT_BYTES))
+        .filter_map(|p| {
+            // No further than the limit, should the file grow.
+            let mut bytes = Vec::new();
+            std::fs::File::open(p).and_then(|f| f.take(MAX_FONT_BYTES + 1).read_to_end(&mut bytes)).ok()?;
+            (bytes.len() as u64 <= MAX_FONT_BYTES).then(|| Arc::new(bytes))
+        })
 }
 
 /// The TrueType and OpenType fonts and collections in `dir` and the
@@ -139,6 +153,18 @@ mod tests {
         }
         assert_eq!(font_files(&fonts), [fonts.join("Mono.ttf")]);
         std::fs::remove_dir_all(fonts).ok();
+    }
+
+    #[test]
+    fn reads_no_font_larger_than_the_largest_installed() {
+        let dir = std::env::temp_dir().join(format!("rinee-fonts-large-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (large, small) = (dir.join("Large.ttf"), dir.join("Small.ttf"));
+        // Its size set, not written.
+        std::fs::File::create(&large).unwrap().set_len(MAX_FONT_BYTES + 1).unwrap();
+        std::fs::write(&small, b"x").unwrap();
+        assert_eq!(read([large, small]).map(|f| f.len()).collect::<Vec<_>>(), [1]);
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]
