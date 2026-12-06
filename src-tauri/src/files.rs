@@ -51,16 +51,21 @@ pub fn read_document(path: &Path) -> Result<String, String> {
 /// The folders and the documents in `dir`, each by name as people sort
 /// them; hidden ones are left out.
 pub fn folder_entries(dir: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
-    entries(dir, &|ext| ext == "rin")
+    entries(dir, true, &|ext| ext == "rin")
 }
 
 /// The folders in `dir` and its files whose (lowercase) extension `keep`
-/// takes, each sorted by name, hidden ones left out.
-fn entries(dir: &Path, keep: &dyn Fn(&str) -> bool) -> (Vec<PathBuf>, Vec<PathBuf>) {
+/// takes, each sorted by name, hidden ones left out, and symbolic links
+/// too unless `links`.
+fn entries(dir: &Path, links: bool, keep: &dyn Fn(&str) -> bool) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let Ok(entries) = fs::read_dir(dir) else { return (Vec::new(), Vec::new()) };
     let (mut folders, mut docs) = (Vec::new(), Vec::new());
-    for p in entries.filter_map(Result::ok).map(|e| e.path()) {
+    for e in entries.filter_map(Result::ok) {
+        let p = e.path();
         if p.file_name().and_then(|n| n.to_str()).is_none_or(|n| n.starts_with('.')) {
+            continue;
+        }
+        if !links && e.file_type().is_ok_and(|t| t.is_symlink()) {
             continue;
         }
         let ext = p.extension().and_then(|e| e.to_str()).map(str::to_lowercase);
@@ -113,7 +118,9 @@ fn natural_order(a: &str, b: &str) -> std::cmp::Ordering {
 
 /// The documents in `dir` and the folders under it, for Quick Open: at
 /// most `limit` of them, nearer ones first, hidden folders and files left
-/// out, and no deeper than 8 folders.
+/// out, and no deeper than 8 folders. No symbolic link is followed: a few
+/// links to a folder holding them would have the walk read it more times
+/// than it could, and others lead out of `dir`.
 pub fn documents_under(dir: &Path, limit: usize) -> Vec<PathBuf> {
     files_under(dir, limit, &|ext| ext == "rin")
 }
@@ -130,7 +137,7 @@ fn files_under(dir: &Path, limit: usize, keep: &dyn Fn(&str) -> bool) -> Vec<Pat
     for _ in 0..=8 {
         let mut next = Vec::new();
         for d in &level {
-            let (folders, docs) = entries(d, keep);
+            let (folders, docs) = entries(d, false, keep);
             for doc in docs {
                 if found.len() == limit {
                     return found;
@@ -610,6 +617,29 @@ mod tests {
         assert_eq!(rel(documents_under(&d, 2)), ["a.rin", "x/b.rin"]);
         assert_eq!(rel(images_under(&d, 10)), ["img/a.svg", "x/Shot.PNG"]);
         fs::remove_dir_all(d).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn finds_no_documents_through_links() {
+        use std::os::unix::fs::symlink;
+        let (d, outside) = (temp_dir("under-links"), temp_dir("under-links-outside"));
+        fs::create_dir_all(d.join("x")).unwrap();
+        fs::write(d.join("a.rin"), "x").unwrap();
+        fs::write(d.join("x/b.rin"), "x").unwrap();
+        fs::write(outside.join("private.rin"), "x").unwrap();
+        // Were links followed, each would hold all of `d` again, nested.
+        for n in 0..4 {
+            symlink(&d, d.join(format!("x/loop{n}"))).unwrap();
+        }
+        symlink(&outside, d.join("peek")).unwrap();
+        symlink(outside.join("private.rin"), d.join("key.rin")).unwrap();
+        let rel = |l: Vec<PathBuf>| -> Vec<String> {
+            l.iter().map(|p| p.strip_prefix(&d).unwrap().to_string_lossy().into_owned()).collect()
+        };
+        assert_eq!(rel(documents_under(&d, 5000)), ["a.rin", "x/b.rin"]);
+        fs::remove_dir_all(d).ok();
+        fs::remove_dir_all(outside).ok();
     }
 
     #[test]
