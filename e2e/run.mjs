@@ -572,9 +572,11 @@ try {
     // Down past the bottom edge, then on round to the first again.
     for (let i = 0; i < n - 1; i++) await key("ArrowDown");
     await sleep(50);
+    await expectEq("document.querySelector('li.selected').id", `completion-item-${n - 1}`);
     await onScreen();
     await key("ArrowDown");
     await sleep(50);
+    await expectEq("document.querySelector('li.selected').id", "completion-item-0");
     await onScreen();
     await expectEq("document.querySelector('.completion') === window.__list", true);
     await key("Escape");
