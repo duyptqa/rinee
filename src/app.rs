@@ -460,6 +460,21 @@ fn reveal_current(nav: &str) {
     }
 }
 
+/// Scrolls the completion list just enough to show its suggestion `i`.
+fn reveal_suggestion(i: usize) {
+    use wasm_bindgen::JsCast;
+    let Some(list) = document().get_element_by_id("completion-list") else { return };
+    let Some(item) = document().get_element_by_id(&format!("completion-item-{i}")) else { return };
+    let Ok(item) = item.dyn_into::<web_sys::HtmlElement>() else { return };
+    // The list is fixed, so the item's offsets are within it.
+    let (top, bottom) = (item.offset_top(), item.offset_top() + item.offset_height());
+    if top < list.scroll_top() {
+        list.set_scroll_top(top);
+    } else if bottom > list.scroll_top() + list.client_height() {
+        list.set_scroll_top(bottom - list.client_height());
+    }
+}
+
 /// Shows the document's own right-click menu (the clipboard's items and
 /// Add Source…) in place of the browser's.
 fn editor_menu(ev: web_sys::MouseEvent) {
@@ -1938,11 +1953,14 @@ pub fn App() -> impl IntoView {
             request_animation_frame(|| reveal_current("nav.outline:not(.files)"));
         }
     });
-    let completion = Memo::new(move |_| ui.status.with(|s| s.completion.clone()));
+    // The suggestions apart from the picked one: the list is built once per
+    // set of them, so moving the pick keeps where it is scrolled.
+    let suggestions = Memo::new(move |_| ui.status.with(|s| s.completion.as_ref().map(|c| c.items.clone())));
+    let picked = Memo::new(move |_| ui.status.with(|s| s.completion.as_ref().map(|c| c.selected)));
     // Where to show it: below the caret, once the frame's layout settled.
     let completion_at = RwSignal::new(None::<(f64, f64)>);
     Effect::new(move |_| {
-        if completion.with(Option::is_some) {
+        if suggestions.with(Option::is_some) {
             request_animation_frame(move || {
                 completion_at.set(crate::editor::caret_rect().map(|r| (r.left(), r.bottom())));
             });
@@ -1953,9 +1971,9 @@ pub fn App() -> impl IntoView {
     // A screen reader in the editor hears the picked suggestion as the
     // arrows move: the editor points at it while the list is shown.
     Effect::new(move |_| {
-        let picked = completion_at.get().and(completion.with(|c| c.as_ref().map(|c| c.selected)));
+        let shown = completion_at.get().and(picked.get());
         let Some(el) = document().query_selector(".editor").ok().flatten() else { return };
-        match picked {
+        match shown {
             Some(i) => {
                 el.set_attribute("aria-controls", "completion-list").ok();
                 el.set_attribute("aria-activedescendant", &format!("completion-item-{i}")).ok();
@@ -1964,6 +1982,13 @@ pub fn App() -> impl IntoView {
                 el.remove_attribute("aria-controls").ok();
                 el.remove_attribute("aria-activedescendant").ok();
             }
+        }
+    });
+    // The picked suggestion stays in sight as the arrows move it, once the
+    // list is built.
+    Effect::new(move |_| {
+        if let Some(i) = completion_at.get().and(picked.get()) {
+            request_animation_frame(move || reveal_suggestion(i));
         }
     });
     let find = ui.find;
@@ -2485,16 +2510,17 @@ pub fn App() -> impl IntoView {
             </Show>
             {move || {
                 let (x, y) = completion_at.get()?;
-                completion.get().map(|c| {
+                suggestions.get().map(|items| {
                     let style = format!("left:{x}px;top:{}px", y + 4.0);
                     view! {
                         <ul class="completion" id="completion-list" style=style role="listbox" aria-label="Suggestions">
-                            {c.items
+                            {items
                                 .into_iter()
                                 .enumerate()
                                 .map(|(i, (label, text))| {
+                                    let on = move || picked.get() == Some(i);
                                     view! {
-                                        <li role="option" id=format!("completion-item-{i}") class:selected=i == c.selected aria-selected=(i == c.selected).to_string()
+                                        <li role="option" id=format!("completion-item-{i}") class:selected=on aria-selected=move || on().to_string()
                                             on:mousedown=move |ev| {
                                                 ev.prevent_default();
                                                 if let Some(ed) = editor() {

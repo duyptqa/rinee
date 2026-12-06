@@ -556,6 +556,29 @@ try {
     await type("e");
     await key("Tab");
   }, refDoc + "@ref(eq-t‸)");
+  const manyDoc = Array.from({ length: 20 }, (_, i) => `# Part ${i} {#sec-${i}}`).join("\n\n") + "\n\nSee ";
+  await test("arrows keep the picked suggestion in a long list on screen", manyDoc + "‸", async () => {
+    await type("@ref(");
+    await sleep(80);
+    const onScreen = async () => {
+      const [list, item] = await evaluate(`["ul.completion", "li.selected"].map(s => { const r = document.querySelector(s).getBoundingClientRect(); return [r.top, r.bottom]; })`);
+      if (item[0] < list[0] || item[1] > list[1]) throw new Error(`picked item at ${item}, list at ${list}`);
+    };
+    const n = await evaluate("document.querySelectorAll('.completion li').length");
+    const shown = await evaluate("(l => l.scrollHeight > l.clientHeight)(document.querySelector('.completion'))");
+    if (!shown) throw new Error(`all ${n} suggestions fit: the list can't scroll`);
+    // The arrows move the pick within the list rather than build a new one.
+    await evaluate("window.__list = document.querySelector('.completion')");
+    // Down past the bottom edge, then on round to the first again.
+    for (let i = 0; i < n - 1; i++) await key("ArrowDown");
+    await sleep(50);
+    await onScreen();
+    await key("ArrowDown");
+    await sleep(50);
+    await onScreen();
+    await expectEq("document.querySelector('.completion') === window.__list", true);
+    await key("Escape");
+  }, manyDoc + "@ref(‸)");
 
   const linkDoc = "# Intro {#sec-intro}\n\n## Next steps\n\n## Costs\n\nSee ";
   await test("typing a #link suggests headings, Enter takes one", linkDoc + "‸", async () => {
