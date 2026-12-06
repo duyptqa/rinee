@@ -51,7 +51,9 @@ fn read(paths: impl IntoIterator<Item = PathBuf>) -> impl Iterator<Item = Arc<Ve
 }
 
 /// The TrueType and OpenType fonts and collections in `dir` and the
-/// folders in it, in order.
+/// folders in it, in order. Links to fonts are kept, as macOS installs
+/// some, but no linked folder is walked: a few links to a folder holding
+/// them would have the walk read it more times than it could.
 fn font_files(dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     walk(dir, 0, &mut out);
@@ -60,10 +62,11 @@ fn font_files(dir: &Path) -> Vec<PathBuf> {
 
 fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
-    let mut paths: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
-    paths.sort();
-    for path in paths {
-        if path.is_dir() {
+    let mut entries: Vec<(PathBuf, bool)> =
+        entries.filter_map(Result::ok).map(|e| (e.path(), e.file_type().is_ok_and(|t| t.is_dir()))).collect();
+    entries.sort();
+    for (path, folder) in entries {
+        if folder {
             if depth < 6 {
                 walk(&path, depth + 1, out);
             }
@@ -122,6 +125,20 @@ mod tests {
         let family = find(&root, "noto sans mono").unwrap();
         assert_eq!(family.regular.map(|f| f.data.len()), Some(mono.len()));
         std::fs::remove_dir_all(root).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn walks_into_no_linked_folders() {
+        let fonts = std::env::temp_dir().join(format!("rinee-fonts-loops-{}", std::process::id()));
+        std::fs::create_dir_all(&fonts).unwrap();
+        std::fs::write(fonts.join("Mono.ttf"), b"x").unwrap();
+        // Were they followed, the font would be found 1,093 times.
+        for n in 0..3 {
+            std::os::unix::fs::symlink(".", fonts.join(format!("loop{n}"))).unwrap();
+        }
+        assert_eq!(font_files(&fonts), [fonts.join("Mono.ttf")]);
+        std::fs::remove_dir_all(fonts).ok();
     }
 
     #[test]
