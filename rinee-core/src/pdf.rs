@@ -247,7 +247,8 @@ pub(crate) fn length(v: &str, em: f32) -> Option<pdf::Length> {
     let n: f32 = n.parse().ok().filter(|n: &f32| written && *n > 0.0)?;
     match per {
         0.0 => (n <= 100.0).then_some(pdf::Length::Percent(n)),
-        _ => Some(pdf::Length::Points(n * per)),
+        // Too large to measure in points is no size.
+        _ => Some(n * per).filter(|p| p.is_finite()).map(pdf::Length::Points),
     }
 }
 
@@ -602,6 +603,8 @@ mod tests {
         assert_eq!(size("width=2em"), (Some(Points(22.0)), None));
         assert_eq!(size("width=-3cm height=x"), (None, None), "not a size");
         assert_eq!(size("width=96 height=150%"), (None, None), "no unit; over the column");
+        let huge = format!("width=2{}cm", "0".repeat(38));
+        assert_eq!(size(&huge), (None, None), "too large to measure in points");
     }
 
     #[test]

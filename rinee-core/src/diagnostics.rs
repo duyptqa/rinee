@@ -19,7 +19,7 @@ pub fn check(analysis: &Analysis) -> Vec<Diagnostic> {
     let doc = analysis.document();
     let mut out = analysis.diagnostics().to_vec();
     front_matter::check(doc, &mut out);
-    images::check(doc, &mut out);
+    images::check(doc, analysis.semantics().settings().font_size.unwrap_or(11.0), &mut out);
     sort(&mut out);
     out
 }

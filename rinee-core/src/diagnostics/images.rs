@@ -7,7 +7,8 @@ use rinc::ast::{BlockKind, Document, InlineKind, each_block, each_inline};
 /// The attributes an image takes, besides its `#label`.
 const ATTRIBUTES: &[&str] = &["width", "height"];
 
-pub(super) fn check(doc: &Document, out: &mut Vec<Diagnostic>) {
+/// `em` is the body text's size in points, as the PDF measures `em` sizes.
+pub(super) fn check(doc: &Document, em: f32, out: &mut Vec<Diagnostic>) {
     let mut figures = std::collections::HashSet::new();
     each_block(&doc.blocks, &mut |b| {
         if let BlockKind::Figure { image, .. } = &b.kind {
@@ -23,7 +24,7 @@ pub(super) fn check(doc: &Document, out: &mut Vec<Diagnostic>) {
                     Diagnostic::error(at.clone(), format!("an image has no attribute `{key}`"))
                         .help("an image takes `width`, `height` and a `#label`"),
                 );
-            } else if crate::pdf::length(value, 11.0).is_none() {
+            } else if crate::pdf::length(value, em).is_none() {
                 out.push(
                     Diagnostic::error(at.clone(), format!("`{key}={value}` isn't a size"))
                         .help("write a number and a unit: `%` (up to 100), `cm`, `mm`, `in`, `pt`, `em` or `px`"),
@@ -78,6 +79,19 @@ mod tests {
         assert_eq!(
             found("![A](a.png){widht=50%}\n\n![B](b.png){width=50}"),
             ["an image has no attribute `widht`", "`width=50` isn't a size"]
+        );
+    }
+
+    #[test]
+    fn a_size_too_large_to_measure_isnt_a_size() {
+        let huge = format!("2{}cm", "0".repeat(38));
+        assert_eq!(found(&format!("![A](a.png){{width={huge}}}")), [format!("`width={huge}` isn't a size")]);
+        assert!(found(&format!("![A](a.png){{width=2{}pt}}", "0".repeat(37))).is_empty(), "large, but finite");
+        let ems = format!("width=2{}em", "0".repeat(37));
+        assert!(found(&format!("![A](a.png){{{ems}}}")).is_empty(), "finite at 11pt");
+        assert_eq!(
+            found(&format!("---\nfontsize: 24pt\n---\n![A](a.png){{{ems}}}")),
+            [format!("`{ems}` isn't a size")]
         );
     }
 
