@@ -12,7 +12,7 @@ use rinee_core::pdf::Family;
 /// The faces of `family` in `root`'s `fonts` folder, if any are there;
 /// otherwise those installed.
 pub fn find(root: &Path, family: &str) -> Option<Family> {
-    if let Some(found) = Family::find(family, read(font_files(&root.join("fonts")))) {
+    if let Some(found) = Family::find(family, read(own_fonts(root))) {
         return Some(found);
     }
     // Files named for the family first, which spares reading all the rest
@@ -49,9 +49,8 @@ fn squash(name: &str) -> String {
 const MAX_FONT_BYTES: u64 = 256 << 20;
 
 /// The files at `paths`, read one at a time as they are needed: only
-/// files, so a font linked to a device such as /dev/zero, or a pipe, beside
-/// a document isn't read without end, and none larger than
-/// [`MAX_FONT_BYTES`].
+/// files, so a font linked to a device such as /dev/zero, or a pipe, isn't
+/// read without end, and none larger than [`MAX_FONT_BYTES`].
 fn read(paths: impl IntoIterator<Item = PathBuf>) -> impl Iterator<Item = Arc<Vec<u8>>> {
     paths
         .into_iter()
@@ -64,29 +63,45 @@ fn read(paths: impl IntoIterator<Item = PathBuf>) -> impl Iterator<Item = Arc<Ve
         })
 }
 
+/// The fonts in `root`'s `fonts` folder, as [`font_files`] finds them but
+/// with no link followed, the folder's own included: a document's folder
+/// lends only fonts it holds, as one link could lead anywhere, and many to
+/// one large font would have it read again and again.
+fn own_fonts(root: &Path) -> Vec<PathBuf> {
+    let dir = root.join("fonts");
+    let mut out = Vec::new();
+    if std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
+        walk(&dir, 0, false, &mut out);
+    }
+    out
+}
+
 /// The TrueType and OpenType fonts and collections in `dir` and the
 /// folders in it, in order. Links to fonts are kept, as macOS installs
 /// some, but no linked folder is walked: a few links to a folder holding
 /// them would have the walk read it more times than it could.
 fn font_files(dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    walk(dir, 0, &mut out);
+    walk(dir, 0, true, &mut out);
     out
 }
 
-fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+/// The fonts in `dir` and the folders in it, as [`font_files`] finds them;
+/// links to fonts only if `links`.
+fn walk(dir: &Path, depth: usize, links: bool, out: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
-    let mut entries: Vec<(PathBuf, bool)> =
-        entries.filter_map(Result::ok).map(|e| (e.path(), e.file_type().is_ok_and(|t| t.is_dir()))).collect();
-    entries.sort();
-    for (path, folder) in entries {
-        if folder {
+    let mut entries: Vec<(PathBuf, std::fs::FileType)> =
+        entries.filter_map(Result::ok).filter_map(|e| Some((e.path(), e.file_type().ok()?))).collect();
+    entries.sort_by(|(p, _), (q, _)| p.cmp(q));
+    for (path, kind) in entries {
+        if kind.is_dir() {
             if depth < 6 {
-                walk(&path, depth + 1, out);
+                walk(&path, depth + 1, links, out);
             }
-        } else if path
-            .extension()
-            .is_some_and(|e| matches!(e.to_ascii_lowercase().to_str(), Some("ttf" | "otf" | "ttc" | "otc")))
+        } else if (links || !kind.is_symlink())
+            && path
+                .extension()
+                .is_some_and(|e| matches!(e.to_ascii_lowercase().to_str(), Some("ttf" | "otf" | "ttc" | "otc")))
         {
             out.push(path);
         }
@@ -153,6 +168,27 @@ mod tests {
         }
         assert_eq!(font_files(&fonts), [fonts.join("Mono.ttf")]);
         std::fs::remove_dir_all(fonts).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_documents_folder_lends_no_linked_fonts() {
+        use std::os::unix::fs::symlink;
+        let root = std::env::temp_dir().join(format!("rinee-fonts-own-{}", std::process::id()));
+        let (fonts, elsewhere) = (root.join("doc/fonts"), root.join("elsewhere"));
+        std::fs::create_dir_all(&fonts).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::write(elsewhere.join("Large.ttf"), b"x").unwrap();
+        std::fs::write(fonts.join("Own.ttf"), b"x").unwrap();
+        for n in 0..3 {
+            symlink(elsewhere.join("Large.ttf"), fonts.join(format!("Copy{n}.ttf"))).unwrap();
+        }
+        assert_eq!(own_fonts(&root.join("doc")), [fonts.join("Own.ttf")]);
+        // Nor a fonts folder that is a link.
+        std::fs::create_dir_all(root.join("other")).unwrap();
+        symlink(&elsewhere, root.join("other/fonts")).unwrap();
+        assert_eq!(own_fonts(&root.join("other")), Vec::<PathBuf>::new());
+        std::fs::remove_dir_all(root).ok();
     }
 
     #[test]
