@@ -149,7 +149,7 @@ pub enum Math {
     /// name such as lim, and its limits: below and above it in display
     /// style, beside it otherwise, and always `beside` it if so (∫).
     Large { text: String, sub: Option<Box<Math>>, sup: Option<Box<Math>>, beside: bool },
-    /// Space, in eighteenths of an em.
+    /// Space, in eighteenths of an em; none if too wide to measure.
     Space(f32),
     /// Words, upright in the text's font.
     Text(String),

@@ -174,7 +174,7 @@ drawn. Arguments may span lines in display math.
 | `@hat(x)` `@bar(x)` `@tilde(x)` `@dot(x)` `@ddot(x)` `@arrow(x)` | 1 | accents |
 | `@bold(x)` `@bb(x)` `@cal(x)` `@frak(x)` | 1 | bold, double-struck (ℝ), calligraphic, fraktur |
 | `@d(x)` | 1 | differential |
-| `@gap(n)` | a number | a space n em wide: `"if" @gap(1) x` |
+| `@gap(n)` | a number, at most 100 | a space n em wide: `"if" @gap(1) x` |
 
 A structure name without `(…)` is an error that shows how to write it.
 
@@ -247,7 +247,7 @@ source it concerns, and many say what to write instead.
 | an empty group `@()` | error |
 | an unknown name | error |
 | a structure without `(…)`, or with the wrong number of arguments | error |
-| `@gap` with anything but one number | error |
+| `@gap` with anything but one number, or wider than 100 em | error |
 | rows of `@mat` of unequal length; a `@cases` row of more than 2 | error |
 | `;` outside `@mat` and `@cases` | error |
 | a missing operand (`a +`, `x^`, `/2`) | error |
@@ -365,6 +365,9 @@ v_"max" ⟶ (sub v "max")
 "if " x ⟶ (juxt "if " x)
 1, @gap(1) "if" x > 0 ⟶ (1 , ((juxt (call @gap 1) "if" x) > 0))
 @gap(0.5) ⟶ (call @gap 0.5)
+@gap(100) ⟶ (call @gap 100)
+@gap(100.5) ⟶ error: `@gap` is at most 100 em wide
+@gap(20000000000000000000000000000000000000) ⟶ error: `@gap` is at most 100 em wide
 @gap(-1) ⟶ error: `@gap` takes a width in em: one number, such as `1` or `0.5`; help: write `@gap(1)`
 @gap(x) ⟶ error: `@gap` takes a width in em: one number, such as `1` or `0.5`; help: write `@gap(1)`
 @gap(1, 2) ⟶ error: `@gap` takes a width in em: one number, such as `1` or `0.5`; help: write `@gap(1)`
