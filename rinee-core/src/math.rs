@@ -417,4 +417,13 @@ mod tests {
         let Formula::Set(Math::Row(row)) = to_pdf("@gap(1.5) \" if \"", false) else { panic!() };
         assert_eq!(row, [Math::Space(27.0), Math::Text(" if ".into())]);
     }
+
+    #[test]
+    fn a_gap_too_wide_is_written_out_in_the_preview_and_the_pdf() {
+        let huge = format!("@gap(2{})", "0".repeat(37));
+        assert_eq!(to_svg(&huge, false, None), None);
+        assert_eq!(to_pdf(&huge, false), rinpdf::doc::Formula::Written(huge.clone()));
+        let widest = to_svg("@gap(100)", false, None).unwrap();
+        assert!(!widest.contains("inf") && !widest.contains("NaN"), "{widest}");
+    }
 }

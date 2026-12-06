@@ -995,6 +995,10 @@ fn row(continued: bool, rest: &[(Op, Expr)]) -> &'static [Class] {
     if continued { &[Class::Relation, Class::Arrow] } else { std::slice::from_ref(&rest[0].0.entry.class) }
 }
 
+/// The widest `@gap`, in em: wider than any page, and small enough for any
+/// backend to measure.
+const MAX_GAP: f64 = 100.0;
+
 /// Whether a structure's rows of arguments fit it.
 fn check_args(s: Structure, name: &str, rows: &[Vec<Expr>], span: &Span) -> Option<Diagnostic> {
     let semi = || {
@@ -1012,7 +1016,10 @@ fn check_args(s: Structure, name: &str, rows: &[Vec<Expr>], span: &Span) -> Opti
             .then(|| Diagnostic::error(span.clone(), "a row of `@cases` holds a value and a condition")),
         _ if rows.len() > 1 => Some(semi()),
         Structure::Gap => match rows.first().map(Vec::as_slice) {
-            Some([Expr { kind: ExprKind::Number(_), .. }]) => None,
+            Some([Expr { kind: ExprKind::Number(n), .. }]) => n
+                .parse::<f64>()
+                .is_ok_and(|n| n > MAX_GAP)
+                .then(|| Diagnostic::error(span.clone(), format!("`@gap` is at most {MAX_GAP} em wide"))),
             _ => Some(
                 Diagnostic::error(span.clone(), "`@gap` takes a width in em: one number, such as `1` or `0.5`")
                     .help(usage()),
