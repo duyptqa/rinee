@@ -268,7 +268,11 @@ impl<'a> Setter<'a> {
                     .collect();
                 self.stacked(placed, width, style)
             }
-            Math::Space(mu) => Laid { width: mu * self.size_of(style) / 18.0, ..Laid::default() },
+            Math::Space(mu) => {
+                // A space too wide to measure is no space.
+                let width = mu * self.size_of(style) / 18.0;
+                Laid { width: if width.is_finite() { width } else { 0.0 }, ..Laid::default() }
+            }
         }
     }
 
@@ -869,6 +873,14 @@ mod tests {
 
     fn laid(math: &Math) -> Laid {
         lay_out(&Fonts::default(), math, 10.0, false)
+    }
+
+    #[test]
+    fn a_space_too_wide_to_measure_is_no_space() {
+        assert_eq!(laid(&Math::Space(18.0)).width, 10.0, "an em");
+        for mu in [f32::INFINITY, f32::NAN, f32::MAX] {
+            assert_eq!(laid(&Math::Space(mu)).width, 0.0, "{mu}");
+        }
     }
 
     #[test]
