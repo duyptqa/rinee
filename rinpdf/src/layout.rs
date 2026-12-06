@@ -732,23 +732,28 @@ impl Layout {
     }
 
     /// Draws an image, centered: its pixels at 96 an inch, made smaller to
-    /// fit the column, and a page with a caption under it.
+    /// fit the column, and a page with a caption under it. A size that isn't
+    /// finite and positive is no size. Sizes are scaled in `f64`, where no
+    /// `f32` size overflows.
     fn picture(&mut self, file: ImageFile, width: Option<Length>, height: Option<Length>) {
-        let (w, h) = (file.width as f32 * 0.75, file.height as f32 * 0.75);
-        let column = self.right - self.left;
-        let length = |l: Length| match l {
-            Length::Points(p) => p,
-            Length::Percent(p) => p / 100.0 * column,
+        let (w, h) = (f64::from(file.width) * 0.75, f64::from(file.height) * 0.75);
+        let column = f64::from(self.right - self.left);
+        let length = |l: Option<Length>| {
+            let l = match l? {
+                Length::Points(p) => f64::from(p),
+                Length::Percent(p) => f64::from(p) / 100.0 * column,
+            };
+            (l.is_finite() && l > 0.0).then_some(l)
         };
-        let (w, h) = match (width.map(length), height.map(length)) {
+        let (w, h) = match (length(width), length(height)) {
             (Some(sw), Some(sh)) => (sw, sh),
             (Some(sw), None) => (sw, h * sw / w),
             (None, Some(sh)) => (w * sh / h, sh),
             (None, None) => (w, h),
         };
-        let room = self.top() - MARGIN_Y - 2.0 * self.body * LEADING;
+        let room = f64::from(self.top() - MARGIN_Y - 2.0 * self.body * LEADING);
         let scale = (column / w).min(room / h).min(1.0);
-        let (w, h) = (w * scale, h * scale);
+        let (w, h) = ((w * scale) as f32, (h * scale) as f32);
         let top = self.advance(h);
         let x = (self.left + self.right - w) / 2.0;
         self.images.push(file);
@@ -1330,6 +1335,10 @@ mod tests {
         assert!((half - column / 2.0).abs() < 0.01, "{half}");
         let all = drawn(Some(Length::Percent(200.0)), None).0;
         assert!((all - column).abs() < 0.01, "no wider than the column: {all}");
+        let (inf, nan) = (Some(Length::Points(f32::INFINITY)), Some(Length::Percent(f32::NAN)));
+        assert_eq!(drawn(inf, nan), (150.0, 75.0), "a size that isn't finite is no size");
+        let tall = drawn(None, Some(Length::Points(f32::MAX)));
+        assert!(tall.0 > 0.0 && tall.1 > 0.0 && tall.1 < A4.1, "too large to scale in f32: {tall:?}");
     }
 
     #[test]
