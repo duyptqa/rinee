@@ -6,6 +6,7 @@
 
 mod github;
 mod release;
+mod schedule;
 mod setting;
 mod state;
 mod version;
@@ -103,12 +104,26 @@ impl Inner {
     }
 }
 
-/// Checks for updates now, then keeps checking.
+/// Checks for updates now, then every hour on the hour.
 pub fn start<R: Runtime>(app: &AppHandle<R>) {
     if let Ok(dir) = crate::data_dir(app) {
         app.state::<Updates>().lock().include_dev = setting::include_dev(&dir);
     }
     tauri::async_runtime::spawn(check(app.clone()));
+    let app = app.clone();
+    let hourly = move || {
+        let mut last = schedule::hour(now_ms() / 1000);
+        loop {
+            std::thread::sleep(schedule::wait(now_ms() / 1000));
+            let hour = schedule::hour(now_ms() / 1000);
+            if hour != last {
+                last = hour;
+                tauri::async_runtime::spawn(check(app.clone()));
+            }
+        }
+    };
+    // Without it, rinee checks at launch only.
+    let _ = std::thread::Builder::new().name("update checks".to_owned()).spawn(hourly);
 }
 
 /// Checks for an update, and again if asked to meanwhile; does nothing
