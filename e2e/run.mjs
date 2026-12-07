@@ -329,6 +329,18 @@ try {
     await send("Input.insertText", { text: "日本" });
     await sleep(30);
   }, "a 日本|b");
+  await test("a paste while composing waits for what is composed", "a |b", async () => {
+    await send("Input.imeSetComposition", { text: "にほ", selectionStart: 2, selectionEnd: 2 });
+    await sleep(20);
+    await evaluate(`(() => {
+      const dt = new DataTransfer();
+      dt.setData("text/plain", "pasted");
+      document.querySelector(".editor").dispatchEvent(new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true }));
+    })()`);
+    await sleep(20);
+    await send("Input.insertText", { text: "日本" });
+    await sleep(30);
+  }, "a 日本|b");
 
   console.log("enter");
   await test("enter makes a paragraph", "one|", () => key("Enter"), "one\n\n|");

@@ -1201,7 +1201,8 @@ impl Editor {
             let ((s_node, s_pos), (e_node, e_pos)) = if ra <= rh { ((&an, a), (&fo, h)) } else { ((&fo, h), (&an, a)) };
             let lo = map.hidden_extent(s_node, s_pos).0;
             let hi = map.hidden_extent(e_node, e_pos).1;
-            if text[..lo].trim().is_empty() && text[hi..].trim().is_empty() {
+            let blank = |t: Option<&str>| t.is_some_and(|t| t.trim().is_empty());
+            if blank(text.get(..lo)) && blank(text.get(hi..)) {
                 (ra, rh) = if ra <= rh { (0, text.len()) } else { (text.len(), 0) };
             }
         }
@@ -1862,6 +1863,11 @@ impl Editor {
 
     fn on_paste(&mut self, e: &ClipboardEvent) {
         e.prevent_default();
+        // Text being composed is the input method's until it is committed:
+        // the page shows it, the source doesn't have it yet.
+        if self.composing.is_some() {
+            return;
+        }
         let Some(data) = e.clipboard_data() else { return };
         let text = data.get_data("text/plain").unwrap_or_default();
         // Text wins: apps like Word put a picture of copied text on the
