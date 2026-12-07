@@ -125,6 +125,7 @@ fn front_matter(lines: &[Line]) -> (Option<FrontMatter>, usize, Vec<Diagnostic>)
         return (None, 0, Vec::new());
     };
     let mut entries: Vec<Entry> = Vec::new();
+    let mut keys = std::collections::HashSet::new();
     let mut diagnostics = Vec::new();
     for l in lines[1..close].iter().filter(|l| !l.is_blank()) {
         let line = l.start..l.start + l.marker().len();
@@ -147,7 +148,7 @@ fn front_matter(lines: &[Line]) -> (Option<FrontMatter>, usize, Vec<Diagnostic>)
                 continue;
             }
         };
-        if entries.iter().any(|e| e.key == key) {
+        if !keys.insert(key) {
             let d = Diagnostic::error(key_span, format!("`{key}` is set already"));
             diagnostics.push(d.help("set each key once"));
             continue;
@@ -968,6 +969,19 @@ mod tests {
         );
         // The first value stands.
         assert_eq!(doc.front_matter.unwrap().get("title"), Some("A"));
+    }
+
+    #[test]
+    fn front_matter_keys_are_checked_once_each() {
+        // Each key was compared with every key before it.
+        let keys: String = (0..100_000).map(|i| format!("key{i:08}: x\n")).collect();
+        let src = format!("---\n{keys}key00000007: y\n---\n");
+        let t = std::time::Instant::now();
+        let (doc, diagnostics) = parse(&src);
+        assert!(t.elapsed() < std::time::Duration::from_secs(5), "{:?}", t.elapsed());
+        assert_eq!(doc.front_matter.unwrap().entries.len(), 100_000);
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics[0].message, "`key00000007` is set already");
     }
 
     #[test]

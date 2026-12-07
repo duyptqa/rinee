@@ -126,6 +126,16 @@ const MAX_PAINTED_MATCHES: usize = 1000;
 /// and those still shown are typeset again.
 const MATH_CACHE_LIMIT: usize = 2000;
 
+/// How many bytes of typeset formulas the editor keeps at most: a formula
+/// past it shows as written. Each glyph is an outline of its own, so a
+/// document of long formulas would otherwise take gigabytes.
+const MATH_SVG_BUDGET: usize = 64 * 1024 * 1024;
+
+/// How many bytes of typeset formulas `math` holds.
+fn math_bytes(math: &HashMap<MathKey, Res>) -> usize {
+    math.values().map(|r| if let Res::Ready(svg) = r { svg.len() } else { 0 }).sum()
+}
+
 #[derive(Clone, Debug, PartialEq)]
 enum Res {
     Pending,
@@ -196,6 +206,10 @@ pub struct Editor {
     elems: Vec<Element>,
     /// Formulas typeset.
     math: HashMap<MathKey, Res>,
+    /// The revision formulas were last let go for taking half the budget:
+    /// once a revision, so the formulas shown, typeset again, can't make
+    /// them be let go again.
+    math_freed: Option<rinee_core::session::Version>,
     images: HashMap<ImageKey, Res>,
     /// The generations of the data rendered pieces read (its `context` is
     /// set when a piece is keyed).
@@ -263,6 +277,7 @@ impl Editor {
                 view: Vec::new(),
                 elems: Vec::new(),
                 math: HashMap::new(),
+                math_freed: None,
                 inputs: Inputs::default(),
                 images: HashMap::new(),
                 piece_cache: HashMap::new(),
@@ -965,6 +980,7 @@ impl Editor {
             missing_math: Default::default(),
             missing_images: Default::default(),
             semantics: st.analysis().semantics(),
+            anchors: Default::default(),
         };
         let text = st.text();
         let sel = st.selection().range();
@@ -1079,8 +1095,14 @@ impl Editor {
         if !tauri::available() {
             return;
         }
-        if self.math.len() + math.len() > MATH_CACHE_LIMIT {
-            // Mostly formulas typed on the way to the ones shown now.
+        // Mostly formulas typed on the way to the ones shown now; past half
+        // the budget, letting them go makes room for new ones.
+        let version = self.state().version();
+        let crowded = math_bytes(&self.math) > MATH_SVG_BUDGET / 2 && self.math_freed != Some(version);
+        if crowded {
+            self.math_freed = Some(version);
+        }
+        if self.math.len() + math.len() > MATH_CACHE_LIMIT || crowded {
             self.math.retain(|_, r| matches!(r, Res::Pending));
         }
         let path = self.path().map(str::to_owned);
@@ -1099,8 +1121,10 @@ impl Editor {
                     if key.3 != ed.session.resources().id() {
                         return;
                     }
-                    // One the PDF sets as written shows as its source.
-                    let typeset = r.ok().flatten();
+                    // One the PDF sets as written shows as its source, as
+                    // does one past the budget.
+                    let room = MATH_SVG_BUDGET.saturating_sub(math_bytes(&ed.math));
+                    let typeset = r.ok().flatten().filter(|svg| svg.len() <= room);
                     let shown = typeset.is_some();
                     ed.math.insert(key, typeset.map_or_else(|| Res::Failed(String::new()), Res::Ready));
                     if shown {
@@ -1200,7 +1224,8 @@ impl Editor {
             let ((s_node, s_pos), (e_node, e_pos)) = if ra <= rh { ((&an, a), (&fo, h)) } else { ((&fo, h), (&an, a)) };
             let lo = map.hidden_extent(s_node, s_pos).0;
             let hi = map.hidden_extent(e_node, e_pos).1;
-            if text[..lo].trim().is_empty() && text[hi..].trim().is_empty() {
+            let blank = |t: Option<&str>| t.is_some_and(|t| t.trim().is_empty());
+            if blank(text.get(..lo)) && blank(text.get(hi..)) {
                 (ra, rh) = if ra <= rh { (0, text.len()) } else { (text.len(), 0) };
             }
         }
@@ -1775,7 +1800,7 @@ impl Editor {
                 // A link within the document goes to its heading's text.
                 let st = self.state();
                 if let Some(start) =
-                    url.strip_prefix('#').and_then(|n| st.analysis().semantics().anchor(n)).map(|a| a.at)
+                    url.strip_prefix('#').and_then(|n| st.analysis().semantics().anchor_index().get(n)).map(|a| a.at)
                 {
                     self.go_to(start + heading_marks(&self.state().text()[start..]));
                 }
@@ -1861,6 +1886,11 @@ impl Editor {
 
     fn on_paste(&mut self, e: &ClipboardEvent) {
         e.prevent_default();
+        // Text being composed is the input method's until it is committed:
+        // the page shows it, the source doesn't have it yet.
+        if self.composing.is_some() {
+            return;
+        }
         let Some(data) = e.clipboard_data() else { return };
         let text = data.get_data("text/plain").unwrap_or_default();
         // Text wins: apps like Word put a picture of copied text on the
@@ -1911,6 +1941,8 @@ struct Lookup<'a> {
     numbering: &'a refs::Numbering,
     bibliography: &'a rinee_core::cite::Bibliography,
     semantics: &'a rinee_core::rinc::semantics::Semantics,
+    /// The semantics' anchors by name, made at the first `#` link.
+    anchors: std::cell::OnceCell<rinee_core::rinc::semantics::AnchorIndex<'a>>,
     /// Formulas to typeset, each with what the backend is sent of it.
     missing_math: RefCell<Vec<(MathKey, Standalone)>>,
     missing_images: RefCell<Vec<ImageKey>>,
@@ -1930,7 +1962,7 @@ impl Resources for Lookup<'_> {
     }
 
     fn has_anchor(&self, anchor: &str) -> bool {
-        self.semantics.anchor(anchor).is_some()
+        self.anchors.get_or_init(|| self.semantics.anchor_index()).get(anchor).is_some()
     }
 
     fn reference(&self, label: &str) -> RefTarget {

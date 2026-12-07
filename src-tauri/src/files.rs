@@ -29,7 +29,10 @@ pub fn read_document(path: &Path) -> Result<String, String> {
     if let Some(e) = not_a_document(path) {
         return Err(e);
     }
-    let size = fs::metadata(path).map_err(|e| format!("Cannot open {}: {e}", path.display()))?.len();
+    let target = linked_document(path)?;
+    let size = fs::metadata(target.as_deref().unwrap_or(path))
+        .map_err(|e| format!("Cannot open {}: {e}", path.display()))?
+        .len();
     if size > MAX_DOCUMENT_BYTES {
         let mb = |n: u64| n.div_ceil(1024 * 1024);
         return Err(format!(
@@ -39,7 +42,8 @@ pub fn read_document(path: &Path) -> Result<String, String> {
             mb(MAX_DOCUMENT_BYTES)
         ));
     }
-    let bytes = fs::read(path).map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
+    let bytes =
+        fs::read(target.as_deref().unwrap_or(path)).map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
     let text = String::from_utf8(bytes)
         .ok()
         .filter(|t| !t.contains('\0'))
@@ -206,9 +210,20 @@ pub fn modified_ms(path: &Path) -> Option<u64> {
 /// Writes a document the user saves, as [`write_atomic`] does, but through
 /// a symbolic link: the file linked to is written, and the link stays.
 pub fn write_document(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let target = linked_document(path)?;
+    write_atomic(target.as_deref().unwrap_or(path), bytes)
+}
+
+/// The file the symbolic link `path` leads to, if it is a link that leads
+/// to one: an error unless that is a document too, as only documents are
+/// opened and saved, whatever a link's own name says.
+fn linked_document(path: &Path) -> Result<Option<PathBuf>, String> {
     let linked = fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink());
     let target = if linked { fs::canonicalize(path).ok() } else { None };
-    write_atomic(target.as_deref().unwrap_or(path), bytes)
+    match target.as_deref().and_then(not_a_document) {
+        Some(e) => Err(e),
+        None => Ok(target),
+    }
 }
 
 /// Writes a file atomically: a crash mid-write never leaves it truncated.
@@ -223,16 +238,17 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     }
     // A writable file in a folder that isn't (no room for the temporary
     // copy) is written in place, as other editors do.
-    let in_place = || -> std::io::Result<()> {
-        let mut f = fs::OpenOptions::new().write(true).truncate(true).open(path)?;
+    let in_place = |old: &fs::Metadata| -> std::io::Result<()> {
+        let mut f = open_in_place(path, old)?;
+        f.set_len(0)?;
         f.write_all(bytes)?;
         f.sync_all()
     };
     let mut tmp = None;
     let result = (|| {
-        let (made, mut f) = match new_beside(path, &name, old.is_some()) {
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && old.is_some() => return in_place(),
-            made => made?,
+        let (made, mut f) = match (new_beside(path, &name, old.is_some()), &old) {
+            (Err(e), Some(old)) if e.kind() == std::io::ErrorKind::PermissionDenied => return in_place(old),
+            (made, _) => made?,
         };
         let made = tmp.insert(made);
         if let Some(old) = &old {
@@ -240,7 +256,11 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
         }
         f.write_all(bytes)?;
         f.sync_all()?;
-        fs::rename(&*made, path)
+        drop(f);
+        match old {
+            Some(_) => replace(made, path),
+            None => fs::rename(&*made, path),
+        }
     })();
     result.map_err(|e| {
         if let Some(tmp) = &tmp {
@@ -248,6 +268,92 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
         }
         format!("Cannot save {}: {e}", path.display())
     })
+}
+
+/// Puts the file `new` in the place of the file at `path`. On Windows, it
+/// takes that file's access control list, which a rename would leave for
+/// the one the folder hands down, so a document only its owner could read
+/// stays so. The old file is kept beside it until `new` has taken its
+/// place, so a replace that fails midway puts it back, and never leaves
+/// the place empty for a rename to fill with another list.
+#[cfg(windows)]
+fn replace(new: &Path, path: &Path) -> std::io::Result<()> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn ReplaceFileW(
+            replaced: *const u16,
+            replacement: *const u16,
+            backup: *const u16,
+            flags: u32,
+            exclude: *mut c_void,
+            reserved: *mut c_void,
+        ) -> i32;
+    }
+    // Named after `new`, whose name was free and can't be foreseen.
+    let mut backup = new.as_os_str().to_owned();
+    backup.push("-old");
+    let backup = PathBuf::from(backup);
+    let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<u16>>();
+    let (replaced, replacement, kept) = (wide(path), wide(new), wide(&backup));
+    // SAFETY: the three names are NUL-terminated and outlive the call, which
+    // is given null reserved pointers.
+    let done = unsafe {
+        ReplaceFileW(
+            replaced.as_ptr(),
+            replacement.as_ptr(),
+            kept.as_ptr(),
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    if done != 0 {
+        let _ = fs::remove_file(&backup);
+        return Ok(());
+    }
+    let e = std::io::Error::last_os_error();
+    // ERROR_UNABLE_TO_MOVE_REPLACEMENT_2: the old file is the backup now, and
+    // `new` couldn't take its place. It is put back, over nothing that may
+    // have been put there since (a link fails if its name is taken).
+    if e.raw_os_error() == Some(1177) {
+        match fs::hard_link(&backup, path) {
+            Ok(()) => _ = fs::remove_file(&backup),
+            Err(r) => return Err(std::io::Error::other(format!("{e}; the file is now {}: {r}", backup.display()))),
+        }
+    }
+    Err(e)
+}
+
+/// Puts the file `new` in the place of the file at `path`.
+#[cfg(not(windows))]
+fn replace(new: &Path, path: &Path) -> std::io::Result<()> {
+    fs::rename(new, path)
+}
+
+/// Opens the file at `path`, which `old` describes, to write it in place:
+/// an error if something else is there now, such as a symbolic link put
+/// in its place since, so that nothing is written through one.
+fn open_in_place(path: &Path, old: &fs::Metadata) -> std::io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true);
+    // FILE_FLAG_OPEN_REPARSE_POINT: a link is opened itself, not followed.
+    #[cfg(windows)]
+    std::os::windows::fs::OpenOptionsExt::custom_flags(&mut options, 0x0020_0000);
+    let f = options.open(path)?;
+    let now = f.metadata()?;
+    #[cfg(unix)]
+    let same = {
+        use std::os::unix::fs::MetadataExt;
+        (now.dev(), now.ino()) == (old.dev(), old.ino())
+    };
+    #[cfg(not(unix))]
+    let same = old.is_file() && now.is_file();
+    if !same {
+        return Err(std::io::Error::other("the file was replaced while being saved"));
+    }
+    Ok(f)
 }
 
 /// A new, hidden file beside `path`, whose name is `name`, for its next
@@ -400,26 +506,48 @@ pub fn import_image(doc_path: &str, src: &Path) -> Result<Imported, String> {
     }
     let root = document_root(Some(doc_path));
     let canonical = |p: &Path| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let real = canonical(src);
+    let inside = real.strip_prefix(canonical(&root)).ok();
     // One already in the folder is linked in place, if Rin can name it
     // there: a name with `:` (a `/` in the Finder) is copied.
-    if let Ok(rel) = canonical(src).strip_prefix(canonical(&root))
+    if let Some(rel) = inside
         && rinee_core::rin::own_path(&rinee_core::rin::address(&relative_url(rel))).is_some()
     {
         return Ok(Imported { path: relative_url(rel), copied: false });
     }
-    let meta = fs::metadata(src).map_err(|e| format!("{}: {e}", src.display()))?;
-    if meta.len() > MAX_IMAGE_BYTES {
-        return Err(format!("{} is too large", src.display()));
+    // Any other file is copied, but not through a link out of the folder,
+    // the file's own or a folder's: one planted in a folder could copy any
+    // file into its assets.
+    let linked = fs::symlink_metadata(src).map_err(|e| format!("{}: {e}", src.display()))?.file_type().is_symlink();
+    let in_folder = src.starts_with(&root) || src.starts_with(canonical(&root));
+    if (linked || in_folder) && inside.is_none() {
+        return Err(format!("{} leads by a link out of the document's folder", src.display()));
     }
-    let bytes = fs::read(src).map_err(|e| format!("{}: {e}", src.display()))?;
+    if !fs::metadata(&real).is_ok_and(|m| m.is_file()) {
+        return Err(format!("{} is not a file", src.display()));
+    }
+    let bytes = read_image(&real)?;
     let name = src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     Ok(Imported { path: save_asset(doc_path, &name, &bytes)?, copied: true })
 }
 
 /// Writes `bytes` into the assets folder under a free variant of `name`.
+/// The folder may be a link, but only to a folder in the document's: one
+/// planted out of it would put images elsewhere.
 fn save_asset(doc_path: &str, name: &str, bytes: &[u8]) -> Result<String, String> {
-    let dir = document_root(Some(doc_path)).join(ASSETS_DIR);
-    fs::create_dir_all(&dir).map_err(|e| format!("Cannot create {}: {e}", dir.display()))?;
+    let root = document_root(Some(doc_path));
+    let dir = root.join(ASSETS_DIR);
+    match fs::create_dir(&dir) {
+        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => {
+            return Err(format!("Cannot create {}: {e}", dir.display()));
+        }
+        _ => {}
+    }
+    let root = fs::canonicalize(&root).map_err(|e| format!("{}: {e}", root.display()))?;
+    let dir = fs::canonicalize(&dir)
+        .ok()
+        .filter(|d| d.starts_with(&root) && d.is_dir())
+        .ok_or_else(|| format!("{ASSETS_DIR} is not a folder in the document's folder"))?;
     let path = unique_path(&dir, &sanitize_file_name(name));
     write_atomic(&path, bytes)?;
     Ok(format!("{ASSETS_DIR}/{}", path.file_name().unwrap_or_default().to_string_lossy()))
@@ -690,6 +818,59 @@ mod tests {
         fs::remove_dir_all(outside).ok();
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn images_are_saved_only_in_the_documents_folder() {
+        let d = temp_dir("assets-link");
+        fs::create_dir_all(d.join("doc/media")).unwrap();
+        fs::create_dir_all(d.join("shared")).unwrap();
+        let doc = d.join("doc/doc.rin").to_string_lossy().into_owned();
+        let url = format!("data:image/png;base64,{}", base64(b"png-bytes"));
+        let refused = "assets is not a folder in the document's folder";
+        for target in ["../shared", "../shared/new", "../../outside"] {
+            std::os::unix::fs::symlink(target, d.join("doc/assets")).unwrap();
+            assert_eq!(save_image_data(&doc, "image.png", &url).unwrap_err(), refused, "{target}");
+            fs::remove_file(d.join("doc/assets")).unwrap();
+        }
+        assert_eq!(fs::read_dir(d.join("shared")).unwrap().count(), 0, "an image was saved outside");
+        // A link to a folder in the document's own is used.
+        std::os::unix::fs::symlink("media", d.join("doc/assets")).unwrap();
+        assert_eq!(save_image_data(&doc, "image.png", &url).unwrap(), "assets/image.png");
+        assert_eq!(fs::read(d.join("doc/media/image.png")).unwrap(), b"png-bytes");
+        fs::remove_dir_all(d).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dropped_link_out_of_the_documents_folder_is_not_copied() {
+        let d = temp_dir("import-link");
+        fs::create_dir_all(d.join("doc/figs")).unwrap();
+        fs::write(d.join("id_rsa"), b"secret").unwrap();
+        fs::write(d.join("doc/figs/a.png"), b"a").unwrap();
+        let root = d.join("doc");
+        std::os::unix::fs::symlink("../id_rsa", root.join("chart.png")).unwrap();
+        std::os::unix::fs::symlink("/dev/zero", root.join("zero.png")).unwrap();
+        std::os::unix::fs::symlink("figs/a.png", root.join("in.png")).unwrap();
+        let doc = root.join("doc.rin").to_string_lossy().into_owned();
+        // Or a file in a linked folder that leads out of it.
+        fs::create_dir_all(d.join("private")).unwrap();
+        fs::write(d.join("private/photo.png"), b"private").unwrap();
+        std::os::unix::fs::symlink("../private", root.join("shared")).unwrap();
+        for name in ["chart.png", "zero.png", "shared/photo.png"] {
+            let err = import_image(&doc, &root.join(name)).unwrap_err();
+            assert!(err.ends_with(&format!("{name} leads by a link out of the document's folder")), "{err}");
+        }
+        assert!(!root.join("assets").exists(), "nothing was copied");
+        // A link within the folder is linked as the file it leads to.
+        let imported = import_image(&doc, &root.join("in.png")).unwrap();
+        assert_eq!(imported, Imported { path: "figs/a.png".to_owned(), copied: false });
+        // Nor is anything but a file read, such as a FIFO.
+        let fifo = d.join("pipe.png");
+        assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+        assert!(import_image(&doc, &fifo).unwrap_err().ends_with("pipe.png is not a file"));
+        fs::remove_dir_all(d).ok();
+    }
+
     // Windows names can't hold `:`.
     #[cfg(unix)]
     #[test]
@@ -764,10 +945,30 @@ mod tests {
         fs::write(&real, "old").unwrap();
         let link = d.join("notes.rin");
         std::os::unix::fs::symlink("real/notes.rin", &link).unwrap();
+        assert_eq!(read_document(&link).unwrap(), "old");
         write_document(&link, b"new").unwrap();
         assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), "the link was replaced");
         assert_eq!(fs::read_to_string(&real).unwrap(), "new");
         assert_eq!(fs::read_dir(d.join("real")).unwrap().count(), 1, "temp file left behind");
+        fs::remove_dir_all(d).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_named_as_a_document_to_another_file_is_neither_read_nor_written() {
+        let d = temp_dir("link-other");
+        fs::create_dir_all(d.join("proj")).unwrap();
+        let other = d.join("target.txt");
+        fs::write(&other, "keep").unwrap();
+        let link = d.join("proj/x.rin");
+        std::os::unix::fs::symlink("../target.txt", &link).unwrap();
+        let refused = "target.txt is not a Rin document: rinee opens and saves only .rin files.";
+        assert_eq!(read_document(&link).unwrap_err(), refused);
+        assert_eq!(write_document(&link, b"new").unwrap_err(), refused);
+        assert_eq!(fs::read_to_string(&other).unwrap(), "keep");
+        // A link to a link to it is refused too.
+        std::os::unix::fs::symlink("x.rin", d.join("proj/y.rin")).unwrap();
+        assert_eq!(read_document(&d.join("proj/y.rin")).unwrap_err(), refused);
         fs::remove_dir_all(d).ok();
     }
 
@@ -810,6 +1011,43 @@ mod tests {
         assert_eq!(fs::read_to_string(&other).unwrap(), "keep");
         assert!(fs::symlink_metadata(&planted).unwrap().file_type().is_symlink());
         assert_eq!(fs::read_dir(&d).unwrap().count(), 3, "temp file left behind");
+        fs::remove_dir_all(d).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_written_in_place_is_not_written_through_a_link_put_there() {
+        let d = temp_dir("in-place-link");
+        let p = d.join("a.rin");
+        fs::write(&p, "old").unwrap();
+        let old = fs::symlink_metadata(&p).unwrap();
+        assert!(open_in_place(&p, &old).is_ok());
+        // Swapped for a link once it was looked at.
+        let other = d.join("other");
+        fs::write(&other, "keep").unwrap();
+        fs::remove_file(&p).unwrap();
+        std::os::unix::fs::symlink("other", &p).unwrap();
+        let err = open_in_place(&p, &old).unwrap_err();
+        assert_eq!(err.to_string(), "the file was replaced while being saved");
+        assert_eq!(fs::read_to_string(&other).unwrap(), "keep");
+        fs::remove_dir_all(d).ok();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn atomic_write_keeps_a_files_access_list() {
+        let d = temp_dir("acl");
+        let p = d.join("private.rin");
+        fs::write(&p, "old").unwrap();
+        let icacls = |args: &[&str]| std::process::Command::new("icacls").arg(&p).args(args).output().unwrap();
+        // Readable by its owner alone, whatever the folder hands down.
+        let user = std::env::var("USERNAME").unwrap();
+        assert!(icacls(&["/inheritance:r", "/grant:r", &format!("{user}:F")]).status.success());
+        let before = icacls(&[]).stdout;
+        write_atomic(&p, b"new").unwrap();
+        assert_eq!(String::from_utf8_lossy(&icacls(&[]).stdout), String::from_utf8_lossy(&before));
+        assert_eq!(fs::read_to_string(&p).unwrap(), "new");
+        assert_eq!(fs::read_dir(&d).unwrap().count(), 1, "temp file left behind");
         fs::remove_dir_all(d).ok();
     }
 

@@ -131,8 +131,9 @@ fn semantics(a: &Analysis) -> String {
     }
     let mut anchors: Vec<String> = rinee_core::outline::anchor_names(a).into_iter().collect();
     anchors.sort();
+    let index = a.semantics().anchor_index();
     for anchor in anchors {
-        let _ = writeln!(out, "anchor {anchor:?} -> {:?}", a.semantics().anchor(&anchor).map(|x| x.at));
+        let _ = writeln!(out, "anchor {anchor:?} -> {:?}", index.get(&anchor).map(|x| x.at));
     }
     for x in a.semantics().anchors() {
         if let Some(id) = x.id() {

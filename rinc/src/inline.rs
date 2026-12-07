@@ -23,7 +23,16 @@ pub(crate) fn parse(src: &str, segments: &[Span]) -> (Vec<Inline>, Vec<Diagnosti
 /// `parse`, for the text of a `@format(…)` if `formatted`.
 pub(crate) fn parse_in(src: &str, segments: &[Span], formatted: bool) -> (Vec<Inline>, Vec<Diagnostic>) {
     let text = segments.iter().map(|s| &src[s.clone()]).collect::<Vec<_>>().join("\n");
-    let parser = Parser { v: &text, toks: Vec::new(), diagnostics: Vec::new(), formatted };
+    let parser = Parser {
+        v: &text,
+        toks: Vec::new(),
+        brackets: Vec::new(),
+        closed_over: 0,
+        links_open: 0,
+        colors: Vec::new(),
+        diagnostics: Vec::new(),
+        formatted,
+    };
     let (mut inlines, mut diagnostics) = parser.run();
     too_deep_as_text(&mut inlines, &text, &mut diagnostics);
     let map = Mapper::new(segments);
@@ -278,12 +287,22 @@ enum Tok {
     Text(Span),
     Delim(Delim),
     ColorOpen { span: Span, color: Color, background: bool },
-    BracketOpen { span: Span, image: bool, active: bool },
+    BracketOpen { span: Span },
 }
 
 struct Parser<'a> {
     v: &'a str,
     toks: Vec<Tok>,
+    /// Where each `BracketOpen` is in `toks`, innermost last, and whether
+    /// it opens an image: a `]` finds its opener without a search.
+    brackets: Vec<(usize, bool)>,
+    /// How many of `brackets`, from the bottom, a link has closed over:
+    /// links hold no links, so these open none, though an image still can.
+    closed_over: usize,
+    /// How many of `brackets` may still open a link.
+    links_open: usize,
+    /// Where each `ColorOpen` is in `toks`, innermost last.
+    colors: Vec<usize>,
     /// What is wrong, at places in `v`.
     diagnostics: Vec<Diagnostic>,
     /// Whether `v` is the text of a `@format(…)`.
@@ -309,7 +328,7 @@ impl Parser<'_> {
                 b'*' | b'~' | b'=' | b'^' => self.delim(i),
                 b'{' => self.brace(i),
                 b'!' if b.get(i + 1) == Some(&b'[') => {
-                    self.toks.push(Tok::BracketOpen { span: i..i + 2, image: true, active: true });
+                    self.open(i..i + 2, true);
                     i + 2
                 }
                 b'[' => self.open_bracket(i),
@@ -330,7 +349,24 @@ impl Parser<'_> {
 
     /// Whether a link's text is open here: links hold no links.
     fn in_link(&self) -> bool {
-        self.toks.iter().any(|t| matches!(t, Tok::BracketOpen { image: false, active: true, .. }))
+        self.links_open > 0
+    }
+
+    /// Opens a link's text, or an image's if `image`.
+    fn open(&mut self, span: Span, image: bool) {
+        self.brackets.push((self.toks.len(), image));
+        self.links_open += usize::from(!image);
+        self.toks.push(Tok::BracketOpen { span });
+    }
+
+    /// Forgets the innermost `BracketOpen`, left in `toks`: where it is,
+    /// whether it opens an image, and whether it may still open anything.
+    fn forget_bracket(&mut self) -> Option<(usize, bool, bool)> {
+        let (o, image) = self.brackets.pop()?;
+        let active = image || self.brackets.len() >= self.closed_over;
+        self.closed_over = self.closed_over.min(self.brackets.len());
+        self.links_open -= usize::from(!image && active);
+        Some((o, image, active))
     }
 
     fn text(&mut self, span: Span) {
@@ -442,6 +478,7 @@ impl Parser<'_> {
             } else {
                 let (background, spec) = inner.strip_prefix("bg:").map_or((false, inner), |s| (true, s));
                 if let Some(color) = Color::parse(spec) {
+                    self.colors.push(self.toks.len());
                     self.toks.push(Tok::ColorOpen { span: i..end, color, background });
                     return end;
                 }
@@ -453,7 +490,11 @@ impl Parser<'_> {
 
     /// Closes the innermost open color at `end`, if there is one.
     fn close_color(&mut self, end: usize) -> bool {
-        let Some(o) = self.toks.iter().rposition(|t| matches!(t, Tok::ColorOpen { .. })) else { return false };
+        let Some(o) = self.colors.pop() else { return false };
+        // The brackets it holds are left as text.
+        while self.brackets.last().is_some_and(|&(b, _)| b > o) {
+            self.forget_bracket();
+        }
         emphasis(&mut self.toks, o + 1, self.v);
         let children = to_inlines(self.toks.drain(o + 1..).collect(), self.v);
         let Some(Tok::ColorOpen { span, color, background }) = self.toks.pop() else { unreachable!() };
@@ -471,23 +512,27 @@ impl Parser<'_> {
                 return i + 3 + len;
             }
         }
-        self.toks.push(Tok::BracketOpen { span: i..i + 1, image: false, active: true });
+        self.open(i..i + 1, false);
         i + 1
     }
 
     /// `]` closing a link or an image, if `(url)` follows; else text.
     fn close_bracket(&mut self, i: usize) -> usize {
-        let Some(o) = self.toks.iter().rposition(|t| matches!(t, Tok::BracketOpen { .. })) else {
+        let Some((o, image, active)) = self.forget_bracket() else {
             self.text(i..i + 1);
             return i + 1;
         };
-        let Tok::BracketOpen { span: open, image, active } = &self.toks[o] else { unreachable!() };
-        let (open, image, active) = (open.clone(), *image, *active);
+        let Tok::BracketOpen { span: open, .. } = &self.toks[o] else { unreachable!() };
+        let open = open.clone();
         let Some((url, title, mut end)) = destination(self.v, i + 1).filter(|_| active) else {
             self.toks[o] = Tok::Text(open);
             self.text(i..i + 1);
             return i + 1;
         };
+        // Colors left open in its text are text.
+        while self.colors.last().is_some_and(|&c| c > o) {
+            self.colors.pop();
+        }
         emphasis(&mut self.toks, o + 1, self.v);
         let children = to_inlines(self.toks.drain(o + 1..).collect(), self.v);
         self.toks.pop();
@@ -503,11 +548,8 @@ impl Parser<'_> {
             children.into_iter().for_each(dismantle);
             self.node(InlineKind::Image { url, alt, title, attrs, id }, open.start..end);
         } else {
-            for t in &mut self.toks {
-                if let Tok::BracketOpen { image: false, active, .. } = t {
-                    *active = false;
-                }
-            }
+            self.closed_over = self.brackets.len();
+            self.links_open = 0;
             self.node(InlineKind::Link { url, title, children }, open.start..end);
         }
         end
@@ -1150,5 +1192,40 @@ mod tests {
         // An opener after a style ends is still found.
         let i = parse_one("*~~[~*\n~\\*~");
         assert!(matches!(i.last().map(|i| &i.kind), Some(Sub(_))), "{i:?}");
+    }
+
+    #[test]
+    fn brackets_and_colors_are_matched_without_a_search() {
+        // Each `]`, `{/}`, link and autolink searched every token before
+        // it.
+        let n = 100_000;
+        let cases = [
+            "$x$]".repeat(n),
+            "[a](b) ".repeat(n),
+            "$x${/}".repeat(n),
+            "<https://a> ".repeat(n),
+            format!("{}{}", "[".repeat(n), "[a](b)".repeat(n)),
+            format!("{}{}", "[".repeat(n), "<https://a>".repeat(n)),
+        ];
+        for src in cases {
+            let t = std::time::Instant::now();
+            parse_one(&src);
+            assert!(t.elapsed() < std::time::Duration::from_secs(5), "{:?}: {:?}", &src[..12], t.elapsed());
+        }
+        // A link still holds no link, and an image still can. A link's end
+        // leaves the colors it holds open as text, and a color's end the
+        // brackets.
+        assert!(matches!(
+            &parse_one("[[a](b)](c)")[..],
+            [Inline { kind: Text(_), .. }, Inline { kind: Link { .. }, .. }, Inline { kind: Text(_), .. }]
+        ));
+        assert!(matches!(&parse_one("![[a](b)](c)")[..], [Inline { kind: Image { .. }, .. }]));
+        let i = parse_one("[{red}a](b){/}");
+        assert!(matches!(&i[..], [Inline { kind: Link { .. }, .. }, Inline { kind: Text(_), .. }]), "{i:?}");
+        let i = parse_one("{red}[a{/}](b)");
+        assert!(
+            matches!(&i[..], [Inline { kind: InlineKind::Color { .. }, .. }, Inline { kind: Text(_), .. }]),
+            "{i:?}"
+        );
     }
 }
