@@ -519,3 +519,26 @@ fn closing_no_update_notice_changes_nothing() {
     assert_eq!(call(&w, "dismiss_update_notice", json!({})), Ok(Value::Null));
     assert_eq!(call(&w, "update_state", json!({})).unwrap()["notice"], Value::Null);
 }
+
+#[test]
+fn restarting_needs_an_update_ready() {
+    let (app, w) = app();
+    let quits = std::sync::Arc::new(std::sync::Mutex::new(0));
+    let counted = quits.clone();
+    app.listen_any("menu", move |e| {
+        if e.payload() == "\"quit\"" {
+            *counted.lock().unwrap() += 1;
+        }
+    });
+    assert_eq!(call(&w, "restart_to_update", json!({})), Err(json!("There is no update ready")));
+    assert!(!*app.state::<AppState>().restarting.lock().unwrap());
+    assert_eq!(*quits.lock().unwrap(), 0);
+}
+
+#[test]
+fn a_quit_kept_from_closing_stops_the_restart() {
+    let (app, w) = app();
+    *app.state::<AppState>().restarting.lock().unwrap() = true;
+    assert_eq!(call(&w, "cancel_quit", json!({})), Ok(Value::Null));
+    assert!(!*app.state::<AppState>().restarting.lock().unwrap());
+}

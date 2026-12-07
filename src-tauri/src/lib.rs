@@ -35,6 +35,9 @@ struct AppState {
     /// The images `save_image` and `import_image` copied beside documents
     /// and not yet linked: those `remove_asset` may take back.
     stored: Mutex<std::collections::HashSet<PathBuf>>,
+    /// Restart to Update is quitting the app, to start the update once it
+    /// has: no window has kept its unsaved changes from the quit.
+    restarting: Mutex<bool>,
 }
 
 #[derive(Serialize)]
@@ -568,12 +571,37 @@ fn on_menu<R: Runtime>(app: &tauri::AppHandle<R>, id: &str) {
     } else if id == menu::NEW_WINDOW {
         let _ = new_window(app, None);
     } else if id == menu::QUIT {
-        for label in app.webview_windows().keys() {
-            let _ = app.emit_to(label, "menu", id);
-        }
+        quit(app);
     } else {
         let _ = app.emit_to(&window, "menu", id);
     }
+}
+
+/// Asks every window to close, each once its unsaved changes are
+/// resolved: the app quits when none is left.
+fn quit<R: Runtime>(app: &tauri::AppHandle<R>) {
+    for label in app.webview_windows().keys() {
+        let _ = app.emit_to(label, "menu", menu::QUIT);
+    }
+}
+
+/// Quits, then starts the update: the same quit as the app menu's, which a
+/// window keeping its unsaved changes stops.
+#[tauri::command]
+fn restart_to_update<R: Runtime>(app: tauri::AppHandle<R>, state: State<'_, AppState>) -> Result<(), String> {
+    if !update::is_ready(&app) {
+        return Err("There is no update ready".to_owned());
+    }
+    *state.restarting.lock().unwrap() = true;
+    quit(&app);
+    Ok(())
+}
+
+/// A window kept its unsaved changes from a quit: the app stays, and a
+/// later quit doesn't restart it.
+#[tauri::command]
+fn cancel_quit(state: State<'_, AppState>) {
+    *state.restarting.lock().unwrap() = false;
 }
 
 #[tauri::command]
@@ -723,6 +751,8 @@ fn handlers<R: Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + Syn
         update::download_update,
         update::set_include_dev,
         update::dismiss_update_notice,
+        restart_to_update,
+        cancel_quit,
     ]
 }
 
@@ -795,9 +825,9 @@ pub fn run() {
             let paths = urls.iter().filter_map(|u| u.to_file_path().ok());
             open_files(app, paths.map(|p| p.to_string_lossy().into_owned()).collect());
         }
-        #[cfg(not(target_os = "macos"))]
         if let tauri::RunEvent::Exit = &event {
-            update::on_exit(app);
+            let restart = *app.state::<AppState>().restarting.lock().unwrap();
+            update::on_exit(app, restart);
         }
         let _ = (app, &event);
     });

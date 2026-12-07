@@ -2055,6 +2055,20 @@ try {
     results.push(ok);
     console.log(ok ? `  ok  New Document in the Files panel, unsaved changes answered ${answer}` : `FAIL  New Document, ${answer} (${made} | ${read} | ${naming})`);
   }
+  for (const [answer, want] of [["Cancel", "cancel_quit"], ["Don't Save", "close_window"]]) {
+    // Quit closes every window once its changes are resolved; one that
+    // keeps them stops the quit, and a restart to update with it.
+    await reloadApp({ disk: "Text", answer });
+    await openFile("/docs/a.rin");
+    await type("!");
+    await evaluate("__calls.length = 0");
+    await evaluate(`__listeners["menu"][0]({ payload: "quit" })`);
+    await sleep(100);
+    const made = await evaluate(calls("cancel_quit", "close_window"));
+    const ok = made === want;
+    results.push(ok);
+    console.log(ok ? `  ok  Quit with unsaved changes, answered ${answer}` : `FAIL  Quit, ${answer} (${made})`);
+  }
   {
     // A folder's New Document, from its right click's menu, makes one there.
     await reloadApp({ disk: "Text" });

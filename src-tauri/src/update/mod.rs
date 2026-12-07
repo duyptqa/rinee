@@ -226,16 +226,29 @@ async fn apply<R: Runtime>(app: &AppHandle<R>, update: Update, bytes: Vec<u8>) -
     Ok(())
 }
 
-/// Installs the update kept until the app exits, if any. The installer
-/// runs once the app has exited, which the plugin does now, and leaves
-/// the app closed.
-#[cfg(not(target_os = "macos"))]
-pub fn on_exit<R: Runtime>(app: &AppHandle<R>) {
-    let installer = app.state::<Updates>().lock().installer.take();
-    if let Some((update, bytes)) = installer {
-        // The app is exiting: there is no window left to say it failed.
-        let _ = update.restart_after_install(false).install(bytes);
+/// Applies the update as the app exits: where it waits for the exit, its
+/// installer runs once the app has exited (which the plugin does now),
+/// then starts the app again with `restart`; elsewhere, `restart` starts
+/// the updated app.
+pub fn on_exit<R: Runtime>(app: &AppHandle<R>, restart: bool) {
+    #[cfg(not(target_os = "macos"))]
+    {
+        let installer = app.state::<Updates>().lock().installer.take();
+        if let Some((update, bytes)) = installer {
+            // Returns only if it failed, with no window left to say so:
+            // the app then starts again as it was, if asked to.
+            let _ = update.restart_after_install(restart).install(bytes);
+        }
     }
+    if restart {
+        app.cleanup_before_exit();
+        tauri::process::restart(&app.env());
+    }
+}
+
+/// Whether an update is ready, to restart to.
+pub fn is_ready<R: Runtime>(app: &AppHandle<R>) -> bool {
+    matches!(app.state::<Updates>().lock().state.status, Status::Ready { .. })
 }
 
 fn now_ms() -> u64 {
