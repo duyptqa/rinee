@@ -19,7 +19,7 @@ use tauri::{AppHandle, Emitter, Manager, Runtime};
 use tauri_plugin_updater::{Update, UpdaterExt};
 
 use release::Release;
-use state::{Offer, State, Status};
+use state::{Notice, Offer, State, Status};
 use version::{Channel, Version};
 
 /// The key dev releases are signed with. Stable releases are verified with
@@ -66,6 +66,8 @@ pub struct View {
     include_dev: bool,
     last_checked: Option<u64>,
     status: Status,
+    /// What document windows say, if anything.
+    notice: Option<Notice>,
 }
 
 impl Updates {
@@ -100,6 +102,7 @@ impl Inner {
             include_dev: self.include_dev,
             last_checked: self.state.last_checked,
             status: self.state.status.clone(),
+            notice: self.state.notice(),
         }
     }
 }
@@ -272,4 +275,10 @@ pub fn set_include_dev<R: Runtime>(app: AppHandle<R>, include: bool) {
     }
     app.state::<Updates>().change(&app, |i| i.include_dev = include);
     tauri::async_runtime::spawn(check(app));
+}
+
+/// Closes the update notice, in every window.
+#[tauri::command]
+pub fn dismiss_update_notice<R: Runtime>(app: AppHandle<R>) {
+    app.state::<Updates>().change(&app, |i| i.state.dismiss());
 }

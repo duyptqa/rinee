@@ -38,6 +38,26 @@ pub enum Status {
     },
 }
 
+/// What every document window says of updates, until it is closed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum Notice {
+    Available { version: Version },
+    Ready { version: Version },
+    DownloadFailed { error: String },
+}
+
+/// The notices closed, which stay closed until the app quits.
+#[derive(Debug, Default)]
+struct Dismissed {
+    /// The newest version whose "available" notice was closed: it shows
+    /// again for a newer one only.
+    available: Option<Version>,
+    ready: bool,
+    /// The last failed download's.
+    failure: bool,
+}
+
 #[derive(Debug)]
 pub struct State {
     pub status: Status,
@@ -45,11 +65,12 @@ pub struct State {
     pub last_checked: Option<u64>,
     /// A check was asked for while one ran: it runs once that one ends.
     again: bool,
+    dismissed: Dismissed,
 }
 
 impl Default for State {
     fn default() -> Self {
-        State { status: Status::UpToDate, last_checked: None, again: false }
+        State { status: Status::UpToDate, last_checked: None, again: false, dismissed: Dismissed::default() }
     }
 }
 
@@ -105,8 +126,36 @@ impl State {
         let offer = offer.clone();
         self.status = match result {
             Ok(()) => Status::Ready { offer },
-            Err(error) => Status::Failed { error, offer: Some(offer) },
+            Err(error) => {
+                self.dismissed.failure = false;
+                Status::Failed { error, offer: Some(offer) }
+            }
         };
+    }
+
+    /// The notice the windows show, if any.
+    pub fn notice(&self) -> Option<Notice> {
+        let dismissed = &self.dismissed;
+        match &self.status {
+            Status::Available { offer } if dismissed.available.as_ref().is_none_or(|v| offer.version > *v) => {
+                Some(Notice::Available { version: offer.version.clone() })
+            }
+            Status::Ready { offer } if !dismissed.ready => Some(Notice::Ready { version: offer.version.clone() }),
+            Status::Failed { error, offer: Some(_) } if !dismissed.failure => {
+                Some(Notice::DownloadFailed { error: error.clone() })
+            }
+            _ => None,
+        }
+    }
+
+    /// Closes the notice shown.
+    pub fn dismiss(&mut self) {
+        match self.notice() {
+            Some(Notice::Available { version }) => self.dismissed.available = Some(version),
+            Some(Notice::Ready { .. }) => self.dismissed.ready = true,
+            Some(Notice::DownloadFailed { .. }) => self.dismissed.failure = true,
+            None => {}
+        }
     }
 
     /// Whether a check was asked for during the last one; asks only once.
@@ -193,5 +242,54 @@ mod tests {
         // A check after a failed download may find the same update again.
         state.downloaded(Err("disk full".to_owned()));
         assert!(state.begin_check());
+    }
+
+    fn v(s: &str) -> Version {
+        Version::parse(s).unwrap()
+    }
+
+    fn found(state: &mut State, version: &str) {
+        assert!(state.begin_check());
+        state.checked(Ok(Some(offer(version))), 0);
+    }
+
+    #[test]
+    fn a_dismissed_update_stays_hidden_until_a_newer_one() {
+        let mut state = State::default();
+        assert_eq!(state.notice(), None);
+        found(&mut state, "0.3.0");
+        assert_eq!(state.notice(), Some(Notice::Available { version: v("0.3.0") }));
+        state.dismiss();
+        assert_eq!(state.notice(), None);
+        // The next hourly check finds it again: no nagging.
+        found(&mut state, "0.3.0");
+        assert_eq!(state.notice(), None);
+        found(&mut state, "0.3.1");
+        assert_eq!(state.notice(), Some(Notice::Available { version: v("0.3.1") }));
+    }
+
+    #[test]
+    fn a_ready_update_and_a_failed_download_each_say_so_until_dismissed() {
+        let mut state = State::default();
+        found(&mut state, "0.3.0");
+        state.begin_download();
+        assert_eq!(state.notice(), None);
+        state.downloaded(Err("disk full".to_owned()));
+        assert_eq!(state.notice(), Some(Notice::DownloadFailed { error: "disk full".to_owned() }));
+        state.dismiss();
+        assert_eq!(state.notice(), None);
+        state.begin_download();
+        state.downloaded(Err("offline".to_owned()));
+        assert_eq!(state.notice(), Some(Notice::DownloadFailed { error: "offline".to_owned() }));
+        state.begin_download();
+        state.downloaded(Ok(()));
+        assert_eq!(state.notice(), Some(Notice::Ready { version: v("0.3.0") }));
+        state.dismiss();
+        assert_eq!(state.notice(), None);
+        // A failed check says nothing: it shows in the window only.
+        let mut state = State::default();
+        assert!(state.begin_check());
+        state.checked(Err("offline".to_owned()), 0);
+        assert_eq!(state.notice(), None);
     }
 }

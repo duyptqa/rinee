@@ -502,6 +502,7 @@ fn a_window_asks_for_the_update_state() {
     assert_eq!(state["status"], json!({ "kind": "upToDate" }));
     assert_eq!(state["includeDev"], json!(false));
     assert_eq!(state["lastChecked"], Value::Null);
+    assert_eq!(state.get("notice"), Some(&Value::Null));
 }
 
 #[test]
@@ -509,4 +510,12 @@ fn nothing_downloads_without_an_update() {
     let (_app, w) = app();
     assert_eq!(call(&w, "download_update", json!({})), Err(json!("There is no update to download")));
     assert_eq!(call(&w, "update_state", json!({})).unwrap()["status"], json!({ "kind": "upToDate" }));
+}
+
+#[test]
+fn closing_no_update_notice_changes_nothing() {
+    let (_app, w) = app();
+    assert_eq!(call(&w, "update_state", json!({})).unwrap()["notice"], Value::Null);
+    assert_eq!(call(&w, "dismiss_update_notice", json!({})), Ok(Value::Null));
+    assert_eq!(call(&w, "update_state", json!({})).unwrap()["notice"], Value::Null);
 }
