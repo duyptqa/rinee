@@ -35,20 +35,21 @@ pub fn rank(query: &str, paths: &[String], root: &str) -> Vec<usize> {
 }
 
 /// Documents under folder `dir` a link being given `typed` could go to:
-/// each as the link writes it (relative, `/` between folders, spaces as
-/// `%20`) and its name. None for a web address.
+/// each as the link writes it (relative, `/` between folders, encoded as
+/// [`address`](crate::rin::address) encodes it) and its name. None for a
+/// web address.
 pub fn link_suggestions(typed: &str, paths: &[String], dir: &str) -> Vec<(String, String)> {
     if typed.contains(':') {
         return Vec::new();
     }
-    let query = typed.replace("%20", " ");
+    let query = crate::rin::local_path(typed);
     rank(&query, paths, dir)
         .into_iter()
         .take(12)
         .map(|i| {
             let rel = relative(&paths[i], dir).replace('\\', "/");
             let name = rel.rsplit('/').next().unwrap_or(&rel).to_owned();
-            (rel.replace(' ', "%20"), name)
+            (crate::rin::address(&rel), name)
         })
         .collect()
 }
@@ -93,5 +94,12 @@ mod tests {
         assert_eq!(s("old%20n"), ["sub/old%20notes.rin"]);
         assert_eq!(link_suggestions("pl", &paths, "/d"), [("plan.rin".to_owned(), "plan.rin".to_owned())]);
         assert!(s("https:").is_empty());
+        // What an address can't hold as it is is encoded, so a name can't
+        // end the address or read as another file's.
+        let paths = ["/d/x)\n\n# Gotcha.rin", "/d/a%41<b>.rin"].map(str::to_owned);
+        let s = |t: &str| link_suggestions(t, &paths, "/d").into_iter().map(|(l, _)| l).collect::<Vec<_>>();
+        assert_eq!(s(""), ["x%29%0A%0A#%20Gotcha.rin", "a%2541%3Cb%3E.rin"]);
+        assert_eq!(s("a%25"), ["a%2541%3Cb%3E.rin"]);
+        assert_eq!(s("x%29"), ["x%29%0A%0A#%20Gotcha.rin"]);
     }
 }
