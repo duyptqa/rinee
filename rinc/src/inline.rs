@@ -29,6 +29,7 @@ pub(crate) fn parse_in(src: &str, segments: &[Span], formatted: bool) -> (Vec<In
         brackets: Vec::new(),
         closed_over: 0,
         links_open: 0,
+        colors: Vec::new(),
         diagnostics: Vec::new(),
         formatted,
     };
@@ -300,6 +301,8 @@ struct Parser<'a> {
     closed_over: usize,
     /// How many of `brackets` may still open a link.
     links_open: usize,
+    /// Where each `ColorOpen` is in `toks`, innermost last.
+    colors: Vec<usize>,
     /// What is wrong, at places in `v`.
     diagnostics: Vec<Diagnostic>,
     /// Whether `v` is the text of a `@format(…)`.
@@ -475,6 +478,7 @@ impl Parser<'_> {
             } else {
                 let (background, spec) = inner.strip_prefix("bg:").map_or((false, inner), |s| (true, s));
                 if let Some(color) = Color::parse(spec) {
+                    self.colors.push(self.toks.len());
                     self.toks.push(Tok::ColorOpen { span: i..end, color, background });
                     return end;
                 }
@@ -486,7 +490,7 @@ impl Parser<'_> {
 
     /// Closes the innermost open color at `end`, if there is one.
     fn close_color(&mut self, end: usize) -> bool {
-        let Some(o) = self.toks.iter().rposition(|t| matches!(t, Tok::ColorOpen { .. })) else { return false };
+        let Some(o) = self.colors.pop() else { return false };
         // The brackets it holds are left as text.
         while self.brackets.last().is_some_and(|&(b, _)| b > o) {
             self.forget_bracket();
@@ -525,6 +529,10 @@ impl Parser<'_> {
             self.text(i..i + 1);
             return i + 1;
         };
+        // Colors left open in its text are text.
+        while self.colors.last().is_some_and(|&c| c > o) {
+            self.colors.pop();
+        }
         emphasis(&mut self.toks, o + 1, self.v);
         let children = to_inlines(self.toks.drain(o + 1..).collect(), self.v);
         self.toks.pop();
@@ -1187,12 +1195,14 @@ mod tests {
     }
 
     #[test]
-    fn brackets_are_matched_without_a_search() {
-        // Each `]`, link and autolink searched every token before it.
+    fn brackets_and_colors_are_matched_without_a_search() {
+        // Each `]`, `{/}`, link and autolink searched every token before
+        // it.
         let n = 100_000;
         let cases = [
             "$x$]".repeat(n),
             "[a](b) ".repeat(n),
+            "$x${/}".repeat(n),
             "<https://a> ".repeat(n),
             format!("{}{}", "[".repeat(n), "[a](b)".repeat(n)),
             format!("{}{}", "[".repeat(n), "<https://a>".repeat(n)),
@@ -1202,13 +1212,16 @@ mod tests {
             parse_one(&src);
             assert!(t.elapsed() < std::time::Duration::from_secs(5), "{:?}: {:?}", &src[..12], t.elapsed());
         }
-        // A link still holds no link, an image still can, and a color's
-        // end leaves the brackets it holds as text.
+        // A link still holds no link, and an image still can. A link's end
+        // leaves the colors it holds open as text, and a color's end the
+        // brackets.
         assert!(matches!(
             &parse_one("[[a](b)](c)")[..],
             [Inline { kind: Text(_), .. }, Inline { kind: Link { .. }, .. }, Inline { kind: Text(_), .. }]
         ));
         assert!(matches!(&parse_one("![[a](b)](c)")[..], [Inline { kind: Image { .. }, .. }]));
+        let i = parse_one("[{red}a](b){/}");
+        assert!(matches!(&i[..], [Inline { kind: Link { .. }, .. }, Inline { kind: Text(_), .. }]), "{i:?}");
         let i = parse_one("{red}[a{/}](b)");
         assert!(
             matches!(&i[..], [Inline { kind: InlineKind::Color { .. }, .. }, Inline { kind: Text(_), .. }]),
