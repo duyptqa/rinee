@@ -863,7 +863,8 @@ pub fn run() {
                 state.paths.lock().unwrap().remove(window.label());
                 // The app quits with its last document window.
                 let app = window.app_handle();
-                if document_windows(app).iter().all(|l| l == window.label())
+                if is_document(window.label())
+                    && document_windows(app).iter().all(|l| l == window.label())
                     && let Some(updates) = app.get_webview_window(update::WINDOW)
                 {
                     let _ = updates.close();
