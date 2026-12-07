@@ -25,6 +25,17 @@ impl rinee_core::pdf::PdfResources for Images {
     }
 }
 
+/// Prints `line` to stderr with its control characters, but for line
+/// breaks and tabs, escaped: what a document or a file name holds can't
+/// drive the terminal.
+fn report(line: &str) {
+    let shown: String = line
+        .chars()
+        .map(|c| if c.is_control() && c != '\n' && c != '\t' { c.escape_default().to_string() } else { c.to_string() })
+        .collect();
+    eprintln!("{shown}");
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let [input, output] = args.as_slice() else {
@@ -34,7 +45,7 @@ fn main() -> ExitCode {
     let source = match std::fs::read_to_string(input) {
         Ok(s) => s.replace("\r\n", "\n"),
         Err(e) => {
-            eprintln!("cannot read {input}: {e}");
+            report(&format!("cannot read {input}: {e}"));
             return ExitCode::FAILURE;
         }
     };
@@ -42,11 +53,11 @@ fn main() -> ExitCode {
     let images = match folder.canonicalize() {
         Ok(folder) => Images(folder),
         Err(e) => {
-            eprintln!("cannot read {}: {e}", folder.display());
+            report(&format!("cannot read {}: {e}", folder.display()));
             return ExitCode::FAILURE;
         }
     };
-    let describe = |d| eprintln!("{input}: {}", rinee_core::diagnostics::describe(&source, d));
+    let describe = |d| report(&format!("{input}: {}", rinee_core::diagnostics::describe(&source, d)));
     let pdf = match rinee_core::pdf::to_pdf_with(&rinc::analyze(source.as_str()), &images) {
         Ok(exported) => {
             exported.warnings.iter().for_each(describe);
@@ -58,7 +69,7 @@ fn main() -> ExitCode {
         }
     };
     if let Err(e) = std::fs::write(output, pdf) {
-        eprintln!("cannot write {output}: {e}");
+        report(&format!("cannot write {output}: {e}"));
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
