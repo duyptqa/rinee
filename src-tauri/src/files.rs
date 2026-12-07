@@ -505,11 +505,13 @@ pub fn import_image(doc_path: &str, src: &Path) -> Result<Imported, String> {
     {
         return Ok(Imported { path: relative_url(rel), copied: false });
     }
-    // Any other file is copied, but not through a link out of the folder:
-    // one planted in a folder could copy any file into its assets.
+    // Any other file is copied, but not through a link out of the folder,
+    // the file's own or a folder's: one planted in a folder could copy any
+    // file into its assets.
     let linked = fs::symlink_metadata(src).map_err(|e| format!("{}: {e}", src.display()))?.file_type().is_symlink();
-    if linked && inside.is_none() {
-        return Err(format!("{} is a link to a file outside the document's folder", src.display()));
+    let in_folder = src.starts_with(&root) || src.starts_with(canonical(&root));
+    if (linked || in_folder) && inside.is_none() {
+        return Err(format!("{} leads by a link out of the document's folder", src.display()));
     }
     if !fs::metadata(&real).is_ok_and(|m| m.is_file()) {
         return Err(format!("{} is not a file", src.display()));
@@ -840,9 +842,13 @@ mod tests {
         std::os::unix::fs::symlink("/dev/zero", root.join("zero.png")).unwrap();
         std::os::unix::fs::symlink("figs/a.png", root.join("in.png")).unwrap();
         let doc = root.join("doc.rin").to_string_lossy().into_owned();
-        for name in ["chart.png", "zero.png"] {
+        // Or a file in a linked folder that leads out of it.
+        fs::create_dir_all(d.join("private")).unwrap();
+        fs::write(d.join("private/photo.png"), b"private").unwrap();
+        std::os::unix::fs::symlink("../private", root.join("shared")).unwrap();
+        for name in ["chart.png", "zero.png", "shared/photo.png"] {
             let err = import_image(&doc, &root.join(name)).unwrap_err();
-            assert!(err.ends_with(&format!("{name} is a link to a file outside the document's folder")), "{err}");
+            assert!(err.ends_with(&format!("{name} leads by a link out of the document's folder")), "{err}");
         }
         assert!(!root.join("assets").exists(), "nothing was copied");
         // A link within the folder is linked as the file it leads to.
