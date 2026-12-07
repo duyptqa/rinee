@@ -283,7 +283,7 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
 /// takes that file's access control list, which a rename would leave for
 /// the one the folder hands down, so a document only its owner could read
 /// stays so. If it can't then be renamed, the file at `path` is gone and
-/// `new` is left as it is.
+/// `new` is renamed to it as it is, without that list.
 #[cfg(windows)]
 fn replace(new: &Path, path: &Path) -> std::io::Result<()> {
     use std::ffi::c_void;
@@ -313,7 +313,17 @@ fn replace(new: &Path, path: &Path) -> std::io::Result<()> {
             std::ptr::null_mut(),
         )
     };
-    if done == 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
+    if done != 0 {
+        return Ok(());
+    }
+    let e = std::io::Error::last_os_error();
+    // ERROR_UNABLE_TO_MOVE_REPLACEMENT: the file replaced is gone and `new`
+    // isn't in its place yet. Put it there as a rename does, so it is found
+    // where it is looked for.
+    if e.raw_os_error() == Some(1176) {
+        return fs::rename(new, path);
+    }
+    Err(e)
 }
 
 /// Puts the file `new` in the place of the file at `path`.
