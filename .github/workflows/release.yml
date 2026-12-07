@@ -235,18 +235,20 @@ jobs:
           cat latest.json
 
       # A release once published is not replaced: this fails if it exists.
-      # Dev releases are prereleases, which the app's stable channel skips.
+      # A stable release is GitHub's latest one, where the app's stable
+      # channel looks; a dev release is a prerelease, and never the latest.
       - name: Upload to the GitHub release
         env:
           CHANNEL: ${{ needs.channel.outputs.channel }}
         run: |
           FILES=(rinee-aarch64-apple-darwin.tar.gz rinee-x86_64-pc-windows-msvc-setup.exe rinee-aarch64-pc-windows-msvc-setup.exe)
           UPDATES=(rinee-aarch64-apple-darwin.app.tar.gz{,.sig} rinee-x86_64-pc-windows-msvc-setup.exe.sig rinee-aarch64-pc-windows-msvc-setup.exe.sig latest.json)
-          PRERELEASE=()
           if [[ "$CHANNEL" == dev ]]; then
-            PRERELEASE=(--prerelease)
+            MARK=(--prerelease --latest=false)
+          else
+            MARK=(--latest)
           fi
-          gh release create "$TAG" "${FILES[@]}" "${UPDATES[@]}" "${PRERELEASE[@]}" --verify-tag --generate-notes
+          gh release create "$TAG" "${FILES[@]}" "${UPDATES[@]}" "${MARK[@]}" --verify-tag --generate-notes
 
   # Homebrew installs stable releases only.
   update-tap:
