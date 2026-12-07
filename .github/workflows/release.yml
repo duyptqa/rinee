@@ -236,9 +236,9 @@ jobs:
 
       # A release once published is not replaced: this fails if it exists.
       # GitHub's latest release is where the app's stable channel looks: a
-      # stable release becomes it unless a newer one already is (an older
-      # line's release published later must not hide it). A dev release is
-      # a prerelease, and never the latest.
+      # stable release becomes it unless a newer stable release exists (an
+      # older line's release published later must not hide it). A dev
+      # release is a prerelease, and never the latest.
       - name: Upload to the GitHub release
         env:
           CHANNEL: ${{ needs.channel.outputs.channel }}
@@ -248,8 +248,9 @@ jobs:
           if [[ "$CHANNEL" == dev ]]; then
             MARK=(--prerelease --latest=false)
           else
-            LATEST=$(gh release view --json tagName --jq .tagName)
-            if [[ "$(printf '%s\n' "${LATEST#v}" "${TAG#v}" | sort -V | tail -n 1)" == "${TAG#v}" ]]; then
+            # The stable releases published so far: none before the first.
+            STABLE=$(gh release list --exclude-drafts --exclude-pre-releases --limit 1000 --json tagName --jq '.[].tagName')
+            if [[ "$(printf '%s\n' "$STABLE" "$TAG" | sed 's/^v//' | sort -V | tail -n 1)" == "${TAG#v}" ]]; then
               MARK=(--latest)
             else
               MARK=(--latest=false)
