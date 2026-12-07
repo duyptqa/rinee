@@ -263,27 +263,19 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
         }
     })();
     result.map_err(|e| {
-        // A replace that failed midway can leave the file gone and its new
-        // contents only in the temporary copy: that copy is then kept.
-        let lost = old.is_some() && fs::symlink_metadata(path).is_err();
-        match &tmp {
-            Some(tmp) if lost => {
-                format!("Cannot save {}: {e}. What was saved is in {}", path.display(), tmp.display())
-            }
-            Some(tmp) => {
-                let _ = fs::remove_file(tmp);
-                format!("Cannot save {}: {e}", path.display())
-            }
-            None => format!("Cannot save {}: {e}", path.display()),
+        if let Some(tmp) = &tmp {
+            let _ = fs::remove_file(tmp);
         }
+        format!("Cannot save {}: {e}", path.display())
     })
 }
 
 /// Puts the file `new` in the place of the file at `path`. On Windows, it
 /// takes that file's access control list, which a rename would leave for
 /// the one the folder hands down, so a document only its owner could read
-/// stays so. If it can't then be renamed, the file at `path` is gone and
-/// `new` is renamed to it as it is, without that list.
+/// stays so. The old file is kept beside it until `new` has taken its
+/// place, so a replace that fails midway puts it back, and never leaves
+/// the place empty for a rename to fill with another list.
 #[cfg(windows)]
 fn replace(new: &Path, path: &Path) -> std::io::Result<()> {
     use std::ffi::c_void;
@@ -299,29 +291,37 @@ fn replace(new: &Path, path: &Path) -> std::io::Result<()> {
             reserved: *mut c_void,
         ) -> i32;
     }
+    // Named after `new`, whose name was free and can't be foreseen.
+    let mut backup = new.as_os_str().to_owned();
+    backup.push("-old");
+    let backup = PathBuf::from(backup);
     let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<u16>>();
-    let (replaced, replacement) = (wide(path), wide(new));
-    // SAFETY: both names are NUL-terminated and outlive the call, which is
-    // given no backup and null reserved pointers.
+    let (replaced, replacement, kept) = (wide(path), wide(new), wide(&backup));
+    // SAFETY: the three names are NUL-terminated and outlive the call, which
+    // is given null reserved pointers.
     let done = unsafe {
         ReplaceFileW(
             replaced.as_ptr(),
             replacement.as_ptr(),
-            std::ptr::null(),
+            kept.as_ptr(),
             0,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
         )
     };
     if done != 0 {
+        let _ = fs::remove_file(&backup);
         return Ok(());
     }
     let e = std::io::Error::last_os_error();
-    // ERROR_UNABLE_TO_MOVE_REPLACEMENT: the file replaced is gone and `new`
-    // isn't in its place yet. Put it there as a rename does, so it is found
-    // where it is looked for.
-    if e.raw_os_error() == Some(1176) {
-        return fs::rename(new, path);
+    // ERROR_UNABLE_TO_MOVE_REPLACEMENT_2: the old file is the backup now, and
+    // `new` couldn't take its place. It is put back, over nothing that may
+    // have been put there since (a link fails if its name is taken).
+    if e.raw_os_error() == Some(1177) {
+        match fs::hard_link(&backup, path) {
+            Ok(()) => _ = fs::remove_file(&backup),
+            Err(r) => return Err(std::io::Error::other(format!("{e}; the file is now {}: {r}", backup.display()))),
+        }
     }
     Err(e)
 }
