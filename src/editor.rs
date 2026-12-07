@@ -126,6 +126,16 @@ const MAX_PAINTED_MATCHES: usize = 1000;
 /// and those still shown are typeset again.
 const MATH_CACHE_LIMIT: usize = 2000;
 
+/// How many bytes of typeset formulas the editor keeps at most: a formula
+/// past it shows as written. Each glyph is an outline of its own, so a
+/// document of long formulas would otherwise take gigabytes.
+const MATH_SVG_BUDGET: usize = 64 * 1024 * 1024;
+
+/// How many bytes of typeset formulas `math` holds.
+fn math_bytes(math: &HashMap<MathKey, Res>) -> usize {
+    math.values().map(|r| if let Res::Ready(svg) = r { svg.len() } else { 0 }).sum()
+}
+
 #[derive(Clone, Debug, PartialEq)]
 enum Res {
     Pending,
@@ -1080,8 +1090,9 @@ impl Editor {
         if !tauri::available() {
             return;
         }
-        if self.math.len() + math.len() > MATH_CACHE_LIMIT {
-            // Mostly formulas typed on the way to the ones shown now.
+        // Mostly formulas typed on the way to the ones shown now; past half
+        // the budget, letting them go makes room for new ones.
+        if self.math.len() + math.len() > MATH_CACHE_LIMIT || math_bytes(&self.math) > MATH_SVG_BUDGET / 2 {
             self.math.retain(|_, r| matches!(r, Res::Pending));
         }
         let path = self.path().map(str::to_owned);
@@ -1100,8 +1111,10 @@ impl Editor {
                     if key.3 != ed.session.resources().id() {
                         return;
                     }
-                    // One the PDF sets as written shows as its source.
-                    let typeset = r.ok().flatten();
+                    // One the PDF sets as written shows as its source, as
+                    // does one past the budget.
+                    let room = MATH_SVG_BUDGET.saturating_sub(math_bytes(&ed.math));
+                    let typeset = r.ok().flatten().filter(|svg| svg.len() <= room);
                     let shown = typeset.is_some();
                     ed.math.insert(key, typeset.map_or_else(|| Res::Failed(String::new()), Res::Ready));
                     if shown {
