@@ -1,14 +1,15 @@
 //! Reading and writing documents and loading images for the editor.
 
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-
-use rinee_core::rin::{MAX_IMAGE_BYTES, own_file, read_image};
 
 /// Documents larger than this are not opened: no hand-written document is
 /// near it, and the editor would hang on one.
 const MAX_DOCUMENT_BYTES: u64 = 20 * 1024 * 1024;
+
+/// Images larger than this are neither shown nor exported.
+const MAX_IMAGE_BYTES: u64 = 25 * 1024 * 1024;
 
 /// Whether `path` names a Rin document, the only kind rinee opens and
 /// saves: its extension is `.rin`.
@@ -302,6 +303,65 @@ pub fn image_src(doc_path: Option<&str>, url: &str) -> Result<String, String> {
         .ok_or_else(|| format!("{url} is not a supported image"))?;
     let path = own_file(root, url)?;
     Ok(format!("data:{mime};base64,{}", base64(&read_image(&path)?)))
+}
+
+/// The bytes of the image file `path`, read no further than
+/// [`MAX_IMAGE_BYTES`]: an error if it holds more.
+pub fn read_image(path: &Path) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    fs::File::open(path)
+        .and_then(|f| f.take(MAX_IMAGE_BYTES + 1).read_to_end(&mut bytes))
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if bytes.len() as u64 > MAX_IMAGE_BYTES {
+        return Err(format!("{} is too large", path.display()));
+    }
+    Ok(bytes)
+}
+
+/// The file of its own that a document in `root` names by the local
+/// address `url` (see [`rinee_core::rin::own_path`]). Its links are read
+/// one at a time and none is followed out of the folder: one that leads
+/// out of it, or names an absolute path, a drive or a share, is refused
+/// before anything there is touched, as is anything but a file.
+pub fn own_file(root: &Path, url: &str) -> Result<PathBuf, String> {
+    use std::path::Component;
+    let outside = || format!("{url} is not a file in the document's folder");
+    let rel = rinee_core::rin::own_path(url).ok_or_else(outside)?;
+    let shown = root.join(&rel);
+    let root = fs::canonicalize(root).map_err(|e| format!("{}: {e}", root.display()))?;
+    let parts = |p: &Path| p.components().rev().map(|c| PathBuf::from(c.as_os_str())).collect::<Vec<_>>();
+    // What is left to walk, its next part last.
+    let mut left = parts(Path::new(&rel));
+    let mut path = root.clone();
+    let mut links = 0;
+    while let Some(part) = left.pop() {
+        match part.components().next() {
+            Some(Component::Normal(name)) => path.push(name),
+            Some(Component::ParentDir) => _ = path.pop(),
+            Some(Component::CurDir) | None => continue,
+            Some(Component::RootDir | Component::Prefix(_)) => return Err(outside()),
+        }
+        if !path.starts_with(&root) {
+            return Err(outside());
+        }
+        let meta = fs::symlink_metadata(&path).map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => format!("{} was not found", shown.display()),
+            _ => format!("{}: {e}", shown.display()),
+        })?;
+        if meta.file_type().is_symlink() {
+            links += 1;
+            let target = fs::read_link(&path).map_err(|e| format!("{}: {e}", shown.display()))?;
+            if links > 32 || target.has_root() || target.components().any(|c| matches!(c, Component::Prefix(_))) {
+                return Err(outside());
+            }
+            path.pop();
+            left.extend(parts(&target));
+        }
+    }
+    if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
+        return Err(outside());
+    }
+    Ok(path)
 }
 
 /// Where pasted and dropped images are stored, next to the document.
@@ -816,31 +876,62 @@ mod tests {
     }
 
     #[test]
-    fn images_are_shown_only_from_the_documents_folder() {
+    fn images_are_files_in_the_documents_folder() {
         let d = temp_dir("own");
         fs::create_dir_all(d.join("doc/assets")).unwrap();
         fs::write(d.join("secret.png"), "outside").unwrap();
+        fs::write(d.join("doc/assets/a.png"), "inside").unwrap();
         let root = d.join("doc");
+        assert!(own_file(&root, "assets/a.png").unwrap().ends_with("doc/assets/a.png"));
         let abs = d.join("secret.png");
         for url in ["../secret.png", "assets/../../secret.png", abs.to_str().unwrap(), "//host/share/a.png"] {
+            let err = own_file(&root, url).unwrap_err();
+            assert!(err.ends_with("is not a file in the document's folder"), "{url}: {err}");
             assert!(image_src(root.join("a.rin").to_str(), url).is_err(), "{url}");
         }
-        let f = fs::File::create(root.join("big.png")).unwrap();
+        fs::remove_dir_all(d).ok();
+    }
+
+    #[test]
+    fn images_are_read_up_to_the_limit() {
+        let d = temp_dir("big-image");
+        let p = d.join("a.png");
+        let f = fs::File::create(&p).unwrap();
+        f.set_len(MAX_IMAGE_BYTES).unwrap();
+        assert_eq!(read_image(&p).unwrap().len() as u64, MAX_IMAGE_BYTES);
         f.set_len(MAX_IMAGE_BYTES + 1).unwrap();
-        assert!(image_src(root.join("a.rin").to_str(), "big.png").unwrap_err().ends_with("big.png is too large"));
+        let err = read_image(&p).unwrap_err();
+        assert!(err.ends_with("a.png is too large"), "{err}");
+        assert!(image_src(d.join("doc.rin").to_str(), "a.png").unwrap_err().ends_with("a.png is too large"));
         fs::remove_dir_all(d).ok();
     }
 
     #[cfg(unix)]
     #[test]
-    fn a_linked_image_shows_as_the_type_its_name_says() {
+    fn links_out_of_the_documents_folder_are_not_followed() {
         let d = temp_dir("own-links");
         fs::create_dir_all(d.join("doc/assets")).unwrap();
+        fs::write(d.join("secret.png"), "outside").unwrap();
+        fs::write(d.join("doc/assets/a.png"), "inside").unwrap();
         let root = d.join("doc");
+        std::os::unix::fs::symlink("assets/a.png", root.join("in.png")).unwrap();
+        std::os::unix::fs::symlink("../secret.png", root.join("out.png")).unwrap();
+        std::os::unix::fs::symlink("/dev/zero", root.join("zero.png")).unwrap();
+        std::os::unix::fs::symlink("..", root.join("up")).unwrap();
+        assert!(own_file(&root, "in.png").unwrap().ends_with("doc/assets/a.png"));
+        // A link in the folder shows as the type its name says.
         fs::write(root.join("assets/blob"), "png bytes").unwrap();
         std::os::unix::fs::symlink("assets/blob", root.join("photo.png")).unwrap();
         let src = image_src(root.join("a.rin").to_str(), "photo.png").unwrap();
         assert!(src.starts_with("data:image/png;base64,"), "{src}");
+        // Refused by what the link says, before anything it names is touched.
+        std::os::unix::fs::symlink("//host/share/a.png", root.join("share.png")).unwrap();
+        std::os::unix::fs::symlink("/no/such/folder/a.png", root.join("absolute.png")).unwrap();
+        std::os::unix::fs::symlink("loop.png", root.join("loop.png")).unwrap();
+        for url in ["out.png", "zero.png", "up/secret.png", "assets", "share.png", "absolute.png", "loop.png"] {
+            let err = own_file(&root, url).unwrap_err();
+            assert!(err.ends_with("is not a file in the document's folder"), "{url}: {err}");
+        }
         fs::remove_dir_all(d).ok();
     }
 }

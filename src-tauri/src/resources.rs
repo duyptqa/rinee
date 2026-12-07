@@ -16,7 +16,7 @@ impl PdfResources for Beside<'_> {
     /// document's folder, or of a document not saved, are not read.
     fn image(&self, url: &str) -> Option<Vec<u8>> {
         let root = files::document_folder(self.doc_path)?;
-        rinee_core::rin::read_image(&rinee_core::rin::own_file(root, url).ok()?).ok()
+        files::read_image(&files::own_file(root, url).ok()?).ok()
     }
 
     fn font(&self, family: &str) -> Option<Family> {
