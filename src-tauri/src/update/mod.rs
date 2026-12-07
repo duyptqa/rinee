@@ -109,6 +109,15 @@ impl Updates {
 }
 
 impl Inner {
+    /// Ends the download; returns whether to check again: Include dev
+    /// versions was turned off during it (when no check could run), and
+    /// the dev version failed to download, so a stable one may be offered.
+    fn downloaded(&mut self, result: Result<(), String>) -> bool {
+        self.state.downloaded(result);
+        let dev = |o: &Offer| o.version.channel() == Channel::Dev;
+        !self.include_dev && matches!(&self.state.status, Status::Failed { offer: Some(o), .. } if dev(o))
+    }
+
     fn view<R: Runtime>(&self, app: &AppHandle<R>) -> View {
         let info = app.package_info();
         View {
@@ -230,7 +239,9 @@ async fn download<R: Runtime>(app: AppHandle<R>, update: Update) {
         Ok(bytes) => apply(&app, update, bytes).await,
         Err(e) => Err(e.to_string()),
     };
-    updates.change(&app, |i| i.state.downloaded(result));
+    if updates.change(&app, |i| i.downloaded(result)) {
+        check(&app);
+    }
 }
 
 /// Installs the update now: the app runs on from what it already loaded
@@ -355,4 +366,36 @@ pub fn make_ready<R: Runtime>(app: &AppHandle<R>, version: &str) {
         i.state.begin_download();
         i.state.downloaded(Ok(()));
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The state while `version` downloads, with dev versions `included`.
+    fn downloading(version: &str, included: bool) -> Inner {
+        let mut inner = Inner { include_dev: included, ..Inner::default() };
+        let offer = Offer { version: Version::parse(version).unwrap(), notes_url: String::new() };
+        assert!(inner.state.begin_check());
+        inner.state.checked(Ok(Some(offer)), 0);
+        inner.state.begin_download();
+        inner
+    }
+
+    #[test]
+    fn a_dev_download_failing_after_dev_versions_are_turned_off_asks_for_a_check() {
+        let mut inner = downloading("0.3.0-dev.1", false);
+        assert!(inner.downloaded(Err("lost".to_owned())));
+        assert!(matches!(inner.state.status, Status::Failed { .. }));
+    }
+
+    #[test]
+    fn other_downloads_ending_ask_for_no_check() {
+        assert!(!downloading("0.3.0-dev.1", true).downloaded(Err("lost".to_owned())));
+        assert!(!downloading("0.3.0", false).downloaded(Err("lost".to_owned())));
+        // A ready update is kept: checks stop once one is.
+        let mut ready = downloading("0.3.0-dev.1", false);
+        assert!(!ready.downloaded(Ok(())));
+        assert!(matches!(ready.state.status, Status::Ready { .. }));
+    }
 }
