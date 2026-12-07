@@ -54,7 +54,7 @@
   },
   "plugins": {
     "updater": {
-      "pubKey": "",
+      "pubkey": "",
       "requireSignedVersion": true,
       "allowDowngrades": false,
       "windows": { "installMode": "passive" }
