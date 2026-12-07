@@ -576,6 +576,20 @@ fn count(
 }
 
 #[test]
+fn restart_to_update_quits_every_document_window() {
+    let (app, w) = app();
+    crate::update::make_ready(app.handle(), "9.0.0");
+    let quits = count(&app, "menu", Some("\"quit\""));
+    assert_eq!(call(&w, "restart_to_update", json!({})), Ok(Value::Null));
+    assert_eq!(*quits.lock().unwrap(), 1);
+    // A second click keeps what the first's quit has closed so far.
+    app.state::<AppState>().restart.lock().unwrap().as_mut().unwrap().push(("doc-2".into(), "/docs/b.rin".into()));
+    assert_eq!(call(&w, "restart_to_update", json!({})), Ok(Value::Null));
+    let closed = app.state::<AppState>().restart.lock().unwrap().clone();
+    assert_eq!(closed, Some(vec![("doc-2".to_owned(), "/docs/b.rin".to_owned())]));
+}
+
+#[test]
 fn a_ready_update_checks_no_more() {
     let (app, w) = app();
     crate::update::make_ready(app.handle(), "9.0.0");

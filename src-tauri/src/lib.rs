@@ -613,7 +613,8 @@ fn restart_to_update<R: Runtime>(app: tauri::AppHandle<R>, state: State<'_, AppS
     if !update::is_ready(&app) {
         return Err("There is no update ready".to_owned());
     }
-    *state.restart.lock().unwrap() = Some(Vec::new());
+    // Asked again, it keeps what the quit has closed so far.
+    state.restart.lock().unwrap().get_or_insert_with(Vec::new);
     quit(&app);
     Ok(())
 }
