@@ -132,6 +132,14 @@ impl Inner {
         release::newest(&answered.releases, running, feed == Feed::All).cloned()
     }
 
+    /// Offers dev versions too, or stable ones only; returns whether it
+    /// started a check, as a change of setting does. Started here, so no
+    /// download of a release the setting no longer offers can begin first.
+    fn set_include_dev(&mut self, include: bool) -> bool {
+        self.include_dev = include;
+        self.state.begin_check()
+    }
+
     /// Ends the download; returns whether it started a check: Include dev
     /// versions was turned off during it (when no check could run), and
     /// the dev version failed to download, so a stable one may be offered.
@@ -342,8 +350,9 @@ pub fn set_include_dev<R: Runtime>(app: AppHandle<R>, include: bool) {
     if let Ok(dir) = crate::data_dir(&app) {
         let _ = setting::save(&dir, include);
     }
-    app.state::<Updates>().change(&app, |i| i.include_dev = include);
-    check(&app);
+    if app.state::<Updates>().change(&app, |i| i.set_include_dev(include)) {
+        tauri::async_runtime::spawn(checking(app));
+    }
 }
 
 /// Closes the update notice, in every window.
@@ -434,6 +443,17 @@ mod tests {
         // At once: no Download of the dev version can come in between.
         assert_eq!(inner.state.status, Status::Checking);
         assert_eq!(inner.state.begin_download(), None);
+    }
+
+    #[test]
+    fn turning_dev_versions_off_starts_a_check_at_once() {
+        let mut inner = downloading("0.3.0-dev.1", true);
+        inner.downloaded(Err("lost".to_owned()));
+        assert!(inner.set_include_dev(false));
+        // No retry of the dev version can come in between.
+        assert_eq!(inner.state.status, Status::Checking);
+        assert_eq!(inner.state.begin_download(), None);
+        assert!(!inner.include_dev);
     }
 
     #[test]
