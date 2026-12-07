@@ -546,9 +546,10 @@ fn a_quit_kept_from_closing_stops_the_restart() {
 #[test]
 fn a_restart_remembers_the_documents_it_closes() {
     let (app, w) = app();
-    call(&w, "set_document", json!({ "dirty": true, "path": "/docs/a.rin" })).unwrap();
     *app.state::<AppState>().restart.lock().unwrap() = Some(Vec::new());
-    call(&w, "close_window", json!({})).unwrap();
+    // The window says which file it shows as it closes: one just saved
+    // may not have reached the backend yet.
+    call(&w, "close_window", json!({ "path": "/docs/a.rin" })).unwrap();
     let closed = app.state::<AppState>().restart.lock().unwrap().clone();
     assert_eq!(closed, Some(vec![("main".to_owned(), "/docs/a.rin".to_owned())]));
 }

@@ -2071,6 +2071,20 @@ try {
     console.log(ok ? `  ok  Quit with unsaved changes, answered ${answer}` : `FAIL  Quit, ${answer} (${made})`);
   }
   {
+    // A new document saved as Quit closes it: its window tells the
+    // backend the file it closes, to reopen after a restart to update.
+    await reloadApp({ answer: "Save", savePath: "/docs/new.rin" });
+    await type("!");
+    await evaluate(`__calls.length = 0; window.__order = []; const inv = __TAURI__.core.invoke; __TAURI__.core.invoke = (cmd, args) => { if (cmd === "set_document" || cmd === "close_window") __order.push(cmd + ":" + (args?.path ?? "-")); return inv(cmd, args); }`);
+    await evaluate(`__listeners["menu"][0]({ payload: "quit" })`);
+    await sleep(300);
+    const closed = await evaluate("JSON.stringify(__args.close_window ?? null)");
+    const order = await evaluate("__order.join()");
+    const ok = closed === JSON.stringify({ path: "/docs/new.rin" });
+    results.push(ok);
+    console.log(ok ? "  ok  Quit tells the backend the file a new document was saved as" : `FAIL  Quit after Save of a new document (${closed} | ${order})`);
+  }
+  {
     // A folder's New Document, from its right click's menu, makes one there.
     await reloadApp({ disk: "Text" });
     await openFile("/docs/a.rin");

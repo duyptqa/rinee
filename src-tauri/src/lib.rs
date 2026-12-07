@@ -691,12 +691,17 @@ fn set_title<R: Runtime>(window: tauri::Window<R>, title: String) -> Result<(), 
     window.set_title(&title).map_err(|e| e.to_string())
 }
 
-/// Closes the window, assuming the frontend already resolved unsaved changes.
+/// Closes the window, assuming the frontend already resolved unsaved
+/// changes; `path` is the file it shows, if any.
 #[tauri::command]
-fn close_window<R: Runtime>(state: State<'_, AppState>, window: tauri::Window<R>) -> Result<(), String> {
+fn close_window<R: Runtime>(
+    state: State<'_, AppState>,
+    window: tauri::Window<R>,
+    path: Option<String>,
+) -> Result<(), String> {
     let label = window.label().to_owned();
     state.dirty.lock().unwrap().remove(&label);
-    let path = state.paths.lock().unwrap().remove(&label);
+    state.paths.lock().unwrap().remove(&label);
     if let (Some(closed), Some(path)) = (state.restart.lock().unwrap().as_mut(), path) {
         closed.push((label, path));
     }

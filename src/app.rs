@@ -1203,7 +1203,13 @@ async fn restore_recovery() {
 async fn close_window() -> bool {
     let close = confirm_discard().await;
     if close {
-        let _: Result<(), _> = tauri::invoke("close_window", &()).await;
+        #[derive(Serialize)]
+        struct Args {
+            path: Option<String>,
+        }
+        // Read now: a file just saved as may not have reached the backend.
+        let path = editor().and_then(|ed| ed.borrow().path().map(str::to_owned));
+        let _: Result<(), _> = tauri::invoke("close_window", &Args { path }).await;
     }
     close
 }
