@@ -132,13 +132,16 @@ impl Inner {
         release::newest(&answered.releases, running, feed == Feed::All).cloned()
     }
 
-    /// Ends the download; returns whether to check again: Include dev
+    /// Ends the download; returns whether it started a check: Include dev
     /// versions was turned off during it (when no check could run), and
     /// the dev version failed to download, so a stable one may be offered.
+    /// Started here, so no download of the dev version can begin first.
     fn downloaded(&mut self, result: Result<(), String>) -> bool {
         self.state.downloaded(result);
         let dev = |o: &Offer| o.version.channel() == Channel::Dev;
-        !self.include_dev && matches!(&self.state.status, Status::Failed { offer: Some(o), .. } if dev(o))
+        let excluded =
+            !self.include_dev && matches!(&self.state.status, Status::Failed { offer: Some(o), .. } if dev(o));
+        excluded && self.state.begin_check()
     }
 
     fn view<R: Runtime>(&self, app: &AppHandle<R>) -> View {
@@ -259,7 +262,7 @@ async fn download<R: Runtime>(app: AppHandle<R>, update: Update) {
         Err(e) => Err(e.to_string()),
     };
     if updates.change(&app, |i| i.downloaded(result)) {
-        check(&app);
+        checking(app.clone()).await;
     }
 }
 
@@ -425,10 +428,12 @@ mod tests {
     }
 
     #[test]
-    fn a_dev_download_failing_after_dev_versions_are_turned_off_asks_for_a_check() {
+    fn a_dev_download_failing_after_dev_versions_are_turned_off_starts_a_check() {
         let mut inner = downloading("0.3.0-dev.1", false);
         assert!(inner.downloaded(Err("lost".to_owned())));
-        assert!(matches!(inner.state.status, Status::Failed { .. }));
+        // At once: no Download of the dev version can come in between.
+        assert_eq!(inner.state.status, Status::Checking);
+        assert_eq!(inner.state.begin_download(), None);
     }
 
     #[test]
