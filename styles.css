@@ -1150,11 +1150,30 @@ code.i {
   gap: 8px;
   margin-top: auto;
 }
-.updates-actions .default {
+/* The button for what comes next, here and in the update notice. */
+.find-btn.default {
   border-color: var(--accent);
   color: var(--accent);
 }
 .updates-actions button:disabled {
   opacity: 0.5;
   cursor: default;
+}
+
+/* What a document window says of updates, above the status bar. */
+.update-notice {
+  position: fixed;
+  right: 16px;
+  bottom: 40px;
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: calc(100vw - 32px);
+  padding: 8px 8px 8px 14px;
+  border: 1px solid var(--faint);
+  border-radius: 8px;
+  background: var(--bg);
+  box-shadow: 0 4px 16px rgb(0 0 0 / 0.12);
+  font: 13px/1.4 var(--font-ui);
 }

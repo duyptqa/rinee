@@ -26,6 +26,16 @@ pub struct View {
     /// When a check last succeeded, in milliseconds since the Unix epoch.
     last_checked: Option<f64>,
     status: Status,
+    /// What document windows say, if anything.
+    notice: Option<NoticeKind>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+enum NoticeKind {
+    Available { version: String },
+    Ready { version: String },
+    DownloadFailed { error: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -149,5 +159,35 @@ pub fn UpdatesWindow() -> impl IntoView {
                 }
             })}
         </main>
+    }
+}
+
+/// What a document window says of updates: that one is available or
+/// ready, or failed to download. Closing it closes it in every window.
+#[component]
+pub fn Notice() -> impl IntoView {
+    let state = state();
+    move || {
+        let view = state.get()?;
+        let app = view.app_name;
+        let (text, action) = match view.notice? {
+            NoticeKind::Available { version } => {
+                (format!("A new version of {app} is available ({version})"), Some(("Download", "download_update")))
+            }
+            NoticeKind::Ready { version } => {
+                (format!("{app} {version} is ready"), Some(("Restart to Update", "restart_to_update")))
+            }
+            NoticeKind::DownloadFailed { error } => (error, None),
+        };
+        Some(view! {
+            <div class="update-notice" role="status">
+                <span class="update-notice-text">{text}</span>
+                {action.map(|(label, cmd)| view! {
+                    <button class="find-btn wide default" on:click=move |_| run(cmd)>{label}</button>
+                })}
+                <button class="find-btn update-notice-close" title="Close" aria-label="Close"
+                    on:click=|_| run("dismiss_update_notice")>"×"</button>
+            </div>
+        })
     }
 }

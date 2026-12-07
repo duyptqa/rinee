@@ -2630,6 +2630,39 @@ try {
     await check("a failed download offers Download again", "Rinee 0.3.0 | Download failed Release notes ↗ | RefreshDownload");
     await reloadApp();
   }
+  {
+    // Every document window shows the same notice; closing it closes it
+    // in all, which the backend does.
+    const view = (revision, notice) => ({ revision, appName: "Rinee", version: "0.3.0", includeDev: false, lastChecked: null, status: { kind: "upToDate" }, notice });
+    await reloadApp({ update: view(1, { kind: "available", version: "0.3.1" }) });
+    const notice = () => evaluate(`document.querySelector(".update-notice")?.textContent ?? "none"`);
+    const check = async (name, want) => {
+      const got = await notice();
+      results.push(got === want);
+      console.log(got === want ? `  ok  ${name}` : `FAIL  ${name}: ${got}`);
+    };
+    await check("a document window says an update is available", "A new version of Rinee is available (0.3.1)Download×");
+    await evaluate(`__calls.length = 0; document.querySelector(".update-notice .default").click(); document.querySelector(".update-notice-close").click()`);
+    await sleep(50);
+    const asked = await evaluate(calls("download_update", "dismiss_update_notice"));
+    results.push(asked === "download_update,dismiss_update_notice");
+    console.log(results.at(-1) ? "  ok  the notice's Download and close ask the backend" : `FAIL  the notice's buttons: ${asked}`);
+    const send_ = (v) => evaluate(`__listeners.update.forEach(f => f({ payload: ${JSON.stringify(v)} }))`);
+    await send_(view(2, { kind: "ready", version: "0.3.1" }));
+    await sleep(50);
+    await check("a ready update offers Restart to Update", "Rinee 0.3.1 is readyRestart to Update×");
+    await evaluate(`__calls.length = 0; document.querySelector(".update-notice .default").click()`);
+    await sleep(50);
+    results.push((await evaluate(calls("restart_to_update"))) === "restart_to_update");
+    console.log(results.at(-1) ? "  ok  Restart to Update asks the backend" : "FAIL  Restart to Update");
+    await send_(view(3, { kind: "downloadFailed", error: "Cannot reach GitHub" }));
+    await sleep(50);
+    await check("a failed download says why", "Cannot reach GitHub×");
+    await send_(view(4, null));
+    await sleep(50);
+    await check("a closed notice goes", "none");
+    await reloadApp();
+  }
 
   if (process.env.SCREENSHOT) {
     const sample = `---\ntitle: Benchmark\n---\n# Summary\n\nOur add-in was {green}**fastest**{/} on 4 of 5 tasks (see @ref(tbl-speed)), with ==no corruption==.\n\n::: tip Recommendation\nShip it to the pilot group.\n:::\n\n| Tool | Word | Excel |\n|---|--:|--:|\n| Ours | {bg:#d4f7d4}1.2s{/} | 0.9s |\n| Other | 2.8s | 1.4s |\n: Task time {#tbl-speed}\n\nInline $x^2$ and code \`fn()\`, a [link](https://x.y).\n\n- [x] Word\n- [ ] Excel\n\n1. one\n2. two\n\n> A quote.\n\n\`\`\`rust\nfn main() {}\n\`\`\`\n\n---\n\nEnd.`;

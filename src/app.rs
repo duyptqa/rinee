@@ -2552,6 +2552,7 @@ pub fn App() -> impl IntoView {
                     }
                 })
             }}
+            <crate::update::Notice/>
             <footer class="status">
                 // The Files sidebar, shown or hidden as View › Files does.
                 <button class="status-sidebar" class:on=move || ui.files_open.get()
