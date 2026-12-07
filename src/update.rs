@@ -112,11 +112,11 @@ pub fn UpdatesWindow() -> impl IntoView {
         <main class="updates">
             {move || state.get().map(|view| {
                 let checked = view.last_checked.map(|ms| format!(" · checked {}", clock(ms))).unwrap_or_default();
-                let offer = match &view.status {
-                    Status::Available { offer } | Status::Downloading { offer, .. } | Status::Ready { offer }
-                    | Status::Failed { offer: Some(offer), .. } => Some(offer.clone()),
-                    _ => None,
-                };
+                // A release is offered: its notes can be read.
+                let notes = matches!(
+                    view.status,
+                    Status::Available { .. } | Status::Downloading { .. } | Status::Ready { .. } | Status::Failed { offer: Some(_), .. }
+                );
                 let busy = matches!(view.status, Status::Checking | Status::Downloading { .. } | Status::Ready { .. });
                 // The button for what comes next: its label and command.
                 let action = match &view.status {
@@ -129,7 +129,7 @@ pub fn UpdatesWindow() -> impl IntoView {
                     <p class="updates-running">{format!("{} {}{checked}", view.app_name, view.version)}</p>
                     <p class="updates-status" class:failed=matches!(view.status, Status::Failed { .. }) role="status">
                         {status_line(&view)}
-                        {offer.map(|_| view! {
+                        {notes.then(|| view! {
                             " "
                             <a href="#" class="updates-notes" on:click=|ev| {
                                 ev.prevent_default();
