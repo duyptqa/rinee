@@ -354,8 +354,10 @@ impl Lower<'_> {
                     (Some(m), true) => m.to_owned(),
                     (None, _) => alt.to_owned(),
                 };
-                let image = self.res.image(&path);
-                // A figure the document check passed: a local PNG or JPEG.
+                // Only a figure the document check passes is read: a PNG or
+                // JPEG of the document's own.
+                let wanted = diagnostics::figure_is_drawable(&path) && crate::rin::own_path(&path).is_some();
+                let image = if wanted { self.res.image(&path) } else { None };
                 let problem = match &image {
                     None => Some(format!("can't read the image `{path}`")),
                     Some(data) if !rinpdf::can_draw(data) => {
@@ -363,7 +365,7 @@ impl Lower<'_> {
                     }
                     Some(_) => None,
                 };
-                if let Some(problem) = problem.filter(|_| diagnostics::figure_is_drawable(&path)) {
+                if let Some(problem) = problem.filter(|_| wanted) {
                     let d = Diagnostic::error(image_span.clone(), problem)
                         .help("put the file at that path, relative to the document");
                     self.diagnostics.borrow_mut().push(d);
@@ -650,6 +652,23 @@ mod tests {
                 ("![B](dog.png)", "can't read the image `dog.png`"),
             ]
         );
+    }
+
+    #[test]
+    fn figures_the_check_refuses_are_not_read() {
+        struct Asked(RefCell<Vec<String>>);
+        impl PdfResources for Asked {
+            fn image(&self, url: &str) -> Option<Vec<u8>> {
+                self.0.borrow_mut().push(url.to_owned());
+                None
+            }
+        }
+        let asked = Asked(RefCell::default());
+        let src = "![A](/dev/zero)\n\n![B](../x.png)\n\n![C](c:x.png)\n\n![D](d.gif)\n\n![E](https://e/e.png)\n\n![F](f.png)\n";
+        let d = to_pdf_with(&rinc::analyze(src), &asked).unwrap_err();
+        assert_eq!(asked.0.into_inner(), ["f.png"]);
+        let unread = d.iter().filter(|d| d.message.starts_with("can't read")).map(|d| &src[d.span.clone()]);
+        assert_eq!(unread.collect::<Vec<_>>(), ["![F](f.png)"]);
     }
 
     #[test]
