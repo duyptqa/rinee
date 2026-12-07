@@ -206,6 +206,10 @@ pub struct Editor {
     elems: Vec<Element>,
     /// Formulas typeset.
     math: HashMap<MathKey, Res>,
+    /// The revision formulas were last let go for taking half the budget:
+    /// once a revision, so the formulas shown, typeset again, can't make
+    /// them be let go again.
+    math_freed: Option<rinee_core::session::Version>,
     images: HashMap<ImageKey, Res>,
     /// The generations of the data rendered pieces read (its `context` is
     /// set when a piece is keyed).
@@ -273,6 +277,7 @@ impl Editor {
                 view: Vec::new(),
                 elems: Vec::new(),
                 math: HashMap::new(),
+                math_freed: None,
                 inputs: Inputs::default(),
                 images: HashMap::new(),
                 piece_cache: HashMap::new(),
@@ -1092,7 +1097,12 @@ impl Editor {
         }
         // Mostly formulas typed on the way to the ones shown now; past half
         // the budget, letting them go makes room for new ones.
-        if self.math.len() + math.len() > MATH_CACHE_LIMIT || math_bytes(&self.math) > MATH_SVG_BUDGET / 2 {
+        let version = self.state().version();
+        let crowded = math_bytes(&self.math) > MATH_SVG_BUDGET / 2 && self.math_freed != Some(version);
+        if crowded {
+            self.math_freed = Some(version);
+        }
+        if self.math.len() + math.len() > MATH_CACHE_LIMIT || crowded {
             self.math.retain(|_, r| matches!(r, Res::Pending));
         }
         let path = self.path().map(str::to_owned);
