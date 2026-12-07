@@ -721,6 +721,7 @@ fn handlers<R: Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + Syn
         update::update_state,
         update::check_for_updates,
         update::download_update,
+        update::set_include_dev,
     ]
 }
 

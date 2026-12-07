@@ -6,6 +6,7 @@
 
 mod github;
 mod release;
+mod setting;
 mod state;
 mod version;
 
@@ -104,6 +105,9 @@ impl Inner {
 
 /// Checks for updates now, then keeps checking.
 pub fn start<R: Runtime>(app: &AppHandle<R>) {
+    if let Ok(dir) = crate::data_dir(app) {
+        app.state::<Updates>().lock().include_dev = setting::include_dev(&dir);
+    }
     tauri::async_runtime::spawn(check(app.clone()));
 }
 
@@ -242,4 +246,15 @@ pub fn download_update<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
     let update = started.ok_or_else(|| "There is no update to download".to_owned())?;
     tauri::async_runtime::spawn(download(app, update));
     Ok(())
+}
+
+/// Offers dev versions too, or stable ones only, and checks again.
+#[tauri::command]
+pub fn set_include_dev<R: Runtime>(app: AppHandle<R>, include: bool) {
+    // Remembered for the next launch; failing that, for this run only.
+    if let Ok(dir) = crate::data_dir(&app) {
+        let _ = setting::save(&dir, include);
+    }
+    app.state::<Updates>().change(&app, |i| i.include_dev = include);
+    tauri::async_runtime::spawn(check(app));
 }
