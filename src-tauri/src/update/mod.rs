@@ -84,14 +84,27 @@ impl Updates {
 
     /// Changes the state with `f`, then tells every window.
     fn change<R: Runtime, T>(&self, app: &AppHandle<R>, f: impl FnOnce(&mut Inner) -> T) -> T {
-        let (result, view) = {
+        let mut result = None;
+        self.change_if(app, |i| {
+            result = Some(f(i));
+            true
+        });
+        result.unwrap()
+    }
+
+    /// Changes the state with `f`, which says whether it did; then, if it
+    /// did, tells every window.
+    fn change_if<R: Runtime>(&self, app: &AppHandle<R>, f: impl FnOnce(&mut Inner) -> bool) -> bool {
+        let view = {
             let mut inner = self.lock();
-            let result = f(&mut inner);
+            if !f(&mut inner) {
+                return false;
+            }
             inner.revision += 1;
-            (result, inner.view(app))
+            inner.view(app)
         };
         let _ = app.emit(EVENT, view);
-        result
+        true
     }
 }
 
@@ -115,7 +128,7 @@ pub fn start<R: Runtime>(app: &AppHandle<R>) {
     if let Ok(dir) = crate::data_dir(app) {
         app.state::<Updates>().lock().include_dev = setting::include_dev(&dir);
     }
-    tauri::async_runtime::spawn(check(app.clone()));
+    check(app);
     let app = app.clone();
     let hourly = move || {
         let mut last = schedule::hour(now_ms() / 1000);
@@ -124,7 +137,7 @@ pub fn start<R: Runtime>(app: &AppHandle<R>) {
             let hour = schedule::hour(now_ms() / 1000);
             if hour != last {
                 last = hour;
-                tauri::async_runtime::spawn(check(app.clone()));
+                check(&app);
             }
         }
     };
@@ -132,11 +145,18 @@ pub fn start<R: Runtime>(app: &AppHandle<R>) {
     let _ = std::thread::Builder::new().name("update checks".to_owned()).spawn(hourly);
 }
 
-/// Checks for an update, and again if asked to meanwhile; does nothing
-/// while one is downloading or ready.
-async fn check<R: Runtime>(app: AppHandle<R>) {
+/// Starts a check for an update in the background, unless one runs (it
+/// then runs again once done) or an update is downloading or ready.
+fn check<R: Runtime>(app: &AppHandle<R>) {
+    if app.state::<Updates>().change_if(app, |i| i.state.begin_check()) {
+        tauri::async_runtime::spawn(checking(app.clone()));
+    }
+}
+
+/// The check `check` started, and those asked for while it ran.
+async fn checking<R: Runtime>(app: AppHandle<R>) {
     let updates = app.state::<Updates>();
-    while updates.change(&app, |i| i.state.begin_check()) {
+    loop {
         let found = find(&app).await;
         let again = updates.change(&app, |i| {
             let (offer, update) = match found {
@@ -146,7 +166,7 @@ async fn check<R: Runtime>(app: AppHandle<R>) {
             };
             i.update = update;
             i.state.checked(offer, now_ms());
-            i.state.take_again()
+            i.state.take_again() && i.state.begin_check()
         });
         if !again {
             break;
@@ -267,7 +287,7 @@ pub fn update_state<R: Runtime>(app: AppHandle<R>) -> View {
 /// Checks for updates (the Check for Updates window's Refresh).
 #[tauri::command]
 pub fn check_for_updates<R: Runtime>(app: AppHandle<R>) {
-    tauri::async_runtime::spawn(check(app));
+    check(&app);
 }
 
 /// Downloads the update offered, in the background.
@@ -290,7 +310,7 @@ pub fn set_include_dev<R: Runtime>(app: AppHandle<R>, include: bool) {
         let _ = setting::save(&dir, include);
     }
     app.state::<Updates>().change(&app, |i| i.include_dev = include);
-    tauri::async_runtime::spawn(check(app));
+    check(&app);
 }
 
 /// Closes the update notice, in every window.
@@ -322,4 +342,17 @@ pub fn open_release_notes<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
     let url = app.state::<Updates>().lock().state.offer().map(|o| o.notes_url.clone());
     let url = url.ok_or_else(|| "There is no release to show".to_owned())?;
     tauri_plugin_opener::open_url(&url, None::<&str>).map_err(|e| format!("Cannot open {url}: {e}"))
+}
+
+/// For tests: puts the update state where it would be once `version` is
+/// downloaded.
+#[cfg(test)]
+pub fn make_ready<R: Runtime>(app: &AppHandle<R>, version: &str) {
+    let offer = Offer { version: Version::parse(version).unwrap(), notes_url: String::new() };
+    app.state::<Updates>().change(app, |i| {
+        assert!(i.state.begin_check());
+        i.state.checked(Ok(Some(offer)), now_ms());
+        i.state.begin_download();
+        i.state.downloaded(Ok(()));
+    });
 }

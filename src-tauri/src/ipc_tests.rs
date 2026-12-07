@@ -558,3 +558,32 @@ fn release_notes_open_only_for_a_release_offered() {
     let (_app, w) = app();
     assert_eq!(call(&w, "open_release_notes", json!({})), Err(json!("There is no release to show")));
 }
+
+/// Counts the events named `event` the app sends.
+fn count(
+    app: &tauri::App<MockRuntime>,
+    event: &str,
+    payload: Option<&'static str>,
+) -> std::sync::Arc<std::sync::Mutex<usize>> {
+    let n = std::sync::Arc::new(std::sync::Mutex::new(0));
+    let counted = n.clone();
+    app.listen_any(event, move |e| {
+        if payload.is_none_or(|p| e.payload() == p) {
+            *counted.lock().unwrap() += 1;
+        }
+    });
+    n
+}
+
+#[test]
+fn a_ready_update_checks_no_more() {
+    let (app, w) = app();
+    crate::update::make_ready(app.handle(), "9.0.0");
+    let before = call(&w, "update_state", json!({})).unwrap();
+    let events = count(&app, "update", None);
+    call(&w, "check_for_updates", json!({})).unwrap();
+    // Time for a check to have started, had it.
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    assert_eq!(*events.lock().unwrap(), 0);
+    assert_eq!(call(&w, "update_state", json!({})).unwrap(), before);
+}
