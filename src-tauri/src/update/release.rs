@@ -38,20 +38,29 @@ struct Listed {
     prerelease: bool,
 }
 
-/// The releases in a GitHub release list: published ones whose tag names a
-/// channel and whose prerelease flag agrees with it (dev releases are
-/// prereleases, stable ones are not), in the list's order.
-pub fn from_github(json: &[u8]) -> Result<Vec<Release>, String> {
-    let listed: Vec<Listed> =
-        serde_json::from_slice(json).map_err(|e| format!("Unexpected answer from GitHub: {e}"))?;
-    Ok(listed
-        .into_iter()
-        .filter(|l| !l.draft)
-        .filter_map(|l| {
-            let (channel, version) = parse_tag(&l.tag_name)?;
-            (l.prerelease == (channel == Channel::Dev)).then_some(Release { tag: l.tag_name, version })
-        })
-        .collect())
+impl Listed {
+    /// The release, if published, its tag names a channel and its
+    /// prerelease flag agrees with it (dev releases are prereleases, stable
+    /// ones are not).
+    fn release(self) -> Option<Release> {
+        let (channel, version) = parse_tag(&self.tag_name)?;
+        (!self.draft && self.prerelease == (channel == Channel::Dev)).then_some(Release { tag: self.tag_name, version })
+    }
+}
+
+fn parse<T: serde::de::DeserializeOwned>(json: &[u8]) -> Result<T, String> {
+    serde_json::from_slice(json).map_err(|e| format!("Unexpected answer from GitHub: {e}"))
+}
+
+/// The releases in a GitHub release list, in its order.
+pub fn from_list(json: &[u8]) -> Result<Vec<Release>, String> {
+    Ok(parse::<Vec<Listed>>(json)?.into_iter().filter_map(Listed::release).collect())
+}
+
+/// GitHub's latest release, if a stable one.
+pub fn from_latest(json: &[u8]) -> Result<Vec<Release>, String> {
+    let release = parse::<Listed>(json)?.release();
+    Ok(release.into_iter().filter(|r| r.channel() == Channel::Stable).collect())
 }
 
 /// The newest release newer than `running`: of the stable channel only, or
@@ -84,7 +93,7 @@ mod tests {
 
     #[test]
     fn keeps_published_releases_of_a_channel_flagged_as_their_channel() {
-        let releases = from_github(LIST.as_bytes()).unwrap();
+        let releases = from_list(LIST.as_bytes()).unwrap();
         let tags: Vec<&str> = releases.iter().map(|r| r.tag.as_str()).collect();
         // A draft, a dev tag not flagged prerelease, a stable tag flagged
         // prerelease and a tag of no channel are not releases.
@@ -92,13 +101,28 @@ mod tests {
         assert_eq!(releases[0].version, v("0.3.1-dev.2"));
         assert_eq!(releases[0].channel(), Channel::Dev);
         assert_eq!(releases[1].channel(), Channel::Stable);
-        assert!(from_github(b"{\"message\": \"Not Found\"}").is_err());
-        assert!(from_github(b"not json").is_err());
+        assert!(from_list(b"{\"message\": \"Not Found\"}").is_err());
+        assert!(from_list(b"not json").is_err());
+    }
+
+    #[test]
+    fn keeps_the_latest_release_if_stable() {
+        let latest =
+            |json: &str| from_latest(json.as_bytes()).map(|r| r.iter().map(|r| r.tag.clone()).collect::<Vec<_>>());
+        assert_eq!(
+            latest(r#"{"tag_name": "v0.3.0", "draft": false, "prerelease": false}"#),
+            Ok(vec!["v0.3.0".to_owned()])
+        );
+        // Only a stable release is the latest one: anything else is none.
+        assert_eq!(latest(r#"{"tag_name": "v0.3.1-dev.1", "draft": false, "prerelease": false}"#), Ok(vec![]));
+        assert_eq!(latest(r#"{"tag_name": "v0.3.1-dev.1", "draft": false, "prerelease": true}"#), Ok(vec![]));
+        assert_eq!(latest(r#"{"tag_name": "nightly", "draft": false, "prerelease": false}"#), Ok(vec![]));
+        assert!(latest("[]").is_err());
     }
 
     #[test]
     fn offers_the_newest_release_of_the_channels_taken() {
-        let releases = from_github(LIST.as_bytes()).unwrap();
+        let releases = from_list(LIST.as_bytes()).unwrap();
         let newest = |running: &str, dev: bool| newest(&releases, &v(running), dev).map(|r| r.tag.as_str());
         assert_eq!(newest("0.2.8", false), Some("v0.2.9"));
         assert_eq!(newest("0.2.8", true), Some("v0.3.1-dev.2"));

@@ -11,6 +11,7 @@ mod setting;
 mod state;
 mod version;
 
+use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -18,6 +19,7 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, Runtime};
 use tauri_plugin_updater::{Update, UpdaterExt};
 
+use github::Feed;
 use release::Release;
 use state::{Notice, Offer, State, Status};
 use version::{Channel, Version};
@@ -40,15 +42,21 @@ pub struct Updates {
     inner: Mutex<Inner>,
 }
 
+/// GitHub's last answer to a feed, and its ETag.
+#[derive(Default)]
+struct Answered {
+    etag: Option<String>,
+    releases: Vec<Release>,
+}
+
 #[derive(Default)]
 struct Inner {
     state: State,
     /// Counts changes, so a window can tell which of two states is newer.
     revision: u64,
     include_dev: bool,
-    /// GitHub's last answer and its ETag.
-    etag: Option<String>,
-    releases: Vec<Release>,
+    /// GitHub's last answer to each feed.
+    answers: HashMap<Feed, Answered>,
     /// The checked update the state offers.
     update: Option<Update>,
     /// The update downloaded, where it waits for the app to exit: a
@@ -109,6 +117,21 @@ impl Updates {
 }
 
 impl Inner {
+    /// The ETag of GitHub's last answer to `feed`.
+    fn etag(&self, feed: Feed) -> Option<String> {
+        self.answers.get(&feed).and_then(|a| a.etag.clone())
+    }
+
+    /// Takes GitHub's answer to `feed`; returns the newest release it
+    /// lists newer than `running`.
+    fn answered(&mut self, feed: Feed, answer: github::Answer, running: &Version) -> Option<Release> {
+        let answered = self.answers.entry(feed).or_default();
+        if let github::Answer::Changed { etag, releases } = answer {
+            *answered = Answered { etag, releases };
+        }
+        release::newest(&answered.releases, running, feed == Feed::All).cloned()
+    }
+
     /// Ends the download; returns whether to check again: Include dev
     /// versions was turned off during it (when no check could run), and
     /// the dev version failed to download, so a stable one may be offered.
@@ -190,17 +213,13 @@ async fn find<R: Runtime>(app: &AppHandle<R>) -> Result<Option<(Offer, Update)>,
     let running = Version::parse(&info.version.to_string())
         .ok_or_else(|| format!("{} {} cannot be updated: its version is not a release's", info.name, info.version))?;
     let updates = app.state::<Updates>();
-    let etag = updates.lock().etag.clone();
-    let answer = github::fetch(&format!("{}/{}", info.name, info.version), etag.as_deref()).await?;
-    let newest = {
-        let mut inner = updates.lock();
-        if let github::Answer::Changed { etag, releases } = answer {
-            inner.etag = etag;
-            inner.releases = releases;
-        }
-        release::newest(&inner.releases, &running, inner.include_dev).cloned()
+    let (feed, etag) = {
+        let inner = updates.lock();
+        let feed = Feed::of(inner.include_dev);
+        (feed, inner.etag(feed))
     };
-    let Some(release) = newest else { return Ok(None) };
+    let answer = github::fetch(feed, &format!("{}/{}", info.name, info.version), etag.as_deref()).await?;
+    let Some(release) = updates.lock().answered(feed, answer, &running) else { return Ok(None) };
     let update = check_release(app, &release).await?;
     Ok(Some((Offer { version: release.version.clone(), notes_url: release.notes_url() }, update)))
 }
@@ -380,6 +399,29 @@ mod tests {
         inner.state.checked(Ok(Some(offer)), 0);
         inner.state.begin_download();
         inner
+    }
+
+    fn release(tag: &str) -> Release {
+        let (_, version) = version::parse_tag(tag).unwrap();
+        Release { tag: tag.to_owned(), version }
+    }
+
+    fn changed(tags: &[&str]) -> github::Answer {
+        github::Answer::Changed { etag: Some(tags.concat()), releases: tags.iter().map(|t| release(t)).collect() }
+    }
+
+    #[test]
+    fn each_feed_keeps_its_own_answer() {
+        let mut inner = Inner::default();
+        let running = Version::parse("0.2.0").unwrap();
+        let mut newest = |feed, answer| inner.answered(feed, answer, &running).map(|r| r.tag);
+        assert_eq!(newest(Feed::Stable, changed(&["v0.3.0"])), Some("v0.3.0".to_owned()));
+        // The other feed's unchanged answer is of its own last list.
+        assert_eq!(newest(Feed::All, github::Answer::Unchanged), None);
+        assert_eq!(newest(Feed::All, changed(&["v0.4.0-dev.1", "v0.3.0"])), Some("v0.4.0-dev.1".to_owned()));
+        assert_eq!(newest(Feed::Stable, github::Answer::Unchanged), Some("v0.3.0".to_owned()));
+        assert_eq!(inner.etag(Feed::Stable), Some("v0.3.0".to_owned()));
+        assert_eq!(inner.etag(Feed::All), Some("v0.4.0-dev.1v0.3.0".to_owned()));
     }
 
     #[test]
