@@ -238,16 +238,17 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     }
     // A writable file in a folder that isn't (no room for the temporary
     // copy) is written in place, as other editors do.
-    let in_place = || -> std::io::Result<()> {
-        let mut f = fs::OpenOptions::new().write(true).truncate(true).open(path)?;
+    let in_place = |old: &fs::Metadata| -> std::io::Result<()> {
+        let mut f = open_in_place(path, old)?;
+        f.set_len(0)?;
         f.write_all(bytes)?;
         f.sync_all()
     };
     let mut tmp = None;
     let result = (|| {
-        let (made, mut f) = match new_beside(path, &name, old.is_some()) {
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && old.is_some() => return in_place(),
-            made => made?,
+        let (made, mut f) = match (new_beside(path, &name, old.is_some()), &old) {
+            (Err(e), Some(old)) if e.kind() == std::io::ErrorKind::PermissionDenied => return in_place(old),
+            (made, _) => made?,
         };
         let made = tmp.insert(made);
         if let Some(old) = &old {
@@ -263,6 +264,30 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
         }
         format!("Cannot save {}: {e}", path.display())
     })
+}
+
+/// Opens the file at `path`, which `old` describes, to write it in place:
+/// an error if something else is there now, such as a symbolic link put
+/// in its place since, so that nothing is written through one.
+fn open_in_place(path: &Path, old: &fs::Metadata) -> std::io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true);
+    // FILE_FLAG_OPEN_REPARSE_POINT: a link is opened itself, not followed.
+    #[cfg(windows)]
+    std::os::windows::fs::OpenOptionsExt::custom_flags(&mut options, 0x0020_0000);
+    let f = options.open(path)?;
+    let now = f.metadata()?;
+    #[cfg(unix)]
+    let same = {
+        use std::os::unix::fs::MetadataExt;
+        (now.dev(), now.ino()) == (old.dev(), old.ino())
+    };
+    #[cfg(not(unix))]
+    let same = old.is_file() && now.is_file();
+    if !same {
+        return Err(std::io::Error::other("the file was replaced while being saved"));
+    }
+    Ok(f)
 }
 
 /// A new, hidden file beside `path`, whose name is `name`, for its next
@@ -845,6 +870,25 @@ mod tests {
         assert_eq!(fs::read_to_string(&other).unwrap(), "keep");
         assert!(fs::symlink_metadata(&planted).unwrap().file_type().is_symlink());
         assert_eq!(fs::read_dir(&d).unwrap().count(), 3, "temp file left behind");
+        fs::remove_dir_all(d).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_written_in_place_is_not_written_through_a_link_put_there() {
+        let d = temp_dir("in-place-link");
+        let p = d.join("a.rin");
+        fs::write(&p, "old").unwrap();
+        let old = fs::symlink_metadata(&p).unwrap();
+        assert!(open_in_place(&p, &old).is_ok());
+        // Swapped for a link once it was looked at.
+        let other = d.join("other");
+        fs::write(&other, "keep").unwrap();
+        fs::remove_file(&p).unwrap();
+        std::os::unix::fs::symlink("other", &p).unwrap();
+        let err = open_in_place(&p, &old).unwrap_err();
+        assert_eq!(err.to_string(), "the file was replaced while being saved");
+        assert_eq!(fs::read_to_string(&other).unwrap(), "keep");
         fs::remove_dir_all(d).ok();
     }
 
