@@ -29,7 +29,10 @@ pub fn read_document(path: &Path) -> Result<String, String> {
     if let Some(e) = not_a_document(path) {
         return Err(e);
     }
-    let size = fs::metadata(path).map_err(|e| format!("Cannot open {}: {e}", path.display()))?.len();
+    let target = linked_document(path)?;
+    let size = fs::metadata(target.as_deref().unwrap_or(path))
+        .map_err(|e| format!("Cannot open {}: {e}", path.display()))?
+        .len();
     if size > MAX_DOCUMENT_BYTES {
         let mb = |n: u64| n.div_ceil(1024 * 1024);
         return Err(format!(
@@ -39,7 +42,8 @@ pub fn read_document(path: &Path) -> Result<String, String> {
             mb(MAX_DOCUMENT_BYTES)
         ));
     }
-    let bytes = fs::read(path).map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
+    let bytes =
+        fs::read(target.as_deref().unwrap_or(path)).map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
     let text = String::from_utf8(bytes)
         .ok()
         .filter(|t| !t.contains('\0'))
@@ -206,9 +210,20 @@ pub fn modified_ms(path: &Path) -> Option<u64> {
 /// Writes a document the user saves, as [`write_atomic`] does, but through
 /// a symbolic link: the file linked to is written, and the link stays.
 pub fn write_document(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let target = linked_document(path)?;
+    write_atomic(target.as_deref().unwrap_or(path), bytes)
+}
+
+/// The file the symbolic link `path` leads to, if it is a link that leads
+/// to one: an error unless that is a document too, as only documents are
+/// opened and saved, whatever a link's own name says.
+fn linked_document(path: &Path) -> Result<Option<PathBuf>, String> {
     let linked = fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink());
     let target = if linked { fs::canonicalize(path).ok() } else { None };
-    write_atomic(target.as_deref().unwrap_or(path), bytes)
+    match target.as_deref().and_then(not_a_document) {
+        Some(e) => Err(e),
+        None => Ok(target),
+    }
 }
 
 /// Writes a file atomically: a crash mid-write never leaves it truncated.
@@ -764,10 +779,30 @@ mod tests {
         fs::write(&real, "old").unwrap();
         let link = d.join("notes.rin");
         std::os::unix::fs::symlink("real/notes.rin", &link).unwrap();
+        assert_eq!(read_document(&link).unwrap(), "old");
         write_document(&link, b"new").unwrap();
         assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), "the link was replaced");
         assert_eq!(fs::read_to_string(&real).unwrap(), "new");
         assert_eq!(fs::read_dir(d.join("real")).unwrap().count(), 1, "temp file left behind");
+        fs::remove_dir_all(d).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_named_as_a_document_to_another_file_is_neither_read_nor_written() {
+        let d = temp_dir("link-other");
+        fs::create_dir_all(d.join("proj")).unwrap();
+        let other = d.join("target.txt");
+        fs::write(&other, "keep").unwrap();
+        let link = d.join("proj/x.rin");
+        std::os::unix::fs::symlink("../target.txt", &link).unwrap();
+        let refused = "target.txt is not a Rin document: rinee opens and saves only .rin files.";
+        assert_eq!(read_document(&link).unwrap_err(), refused);
+        assert_eq!(write_document(&link, b"new").unwrap_err(), refused);
+        assert_eq!(fs::read_to_string(&other).unwrap(), "keep");
+        // A link to a link to it is refused too.
+        std::os::unix::fs::symlink("x.rin", d.join("proj/y.rin")).unwrap();
+        assert_eq!(read_document(&d.join("proj/y.rin")).unwrap_err(), refused);
         fs::remove_dir_all(d).ok();
     }
 
