@@ -1132,6 +1132,11 @@ code.i {
 .updates-running {
   color: var(--muted);
 }
+/* A long error scrolls, leaving the buttons in the window. */
+.updates-status {
+  min-height: 0;
+  overflow-y: auto;
+}
 .updates-status.failed {
   color: var(--caution);
 }

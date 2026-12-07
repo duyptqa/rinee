@@ -2642,6 +2642,15 @@ try {
     await send_(view(6, { kind: "failed", error: "Download failed", offer }));
     await sleep(50);
     await check("a failed download offers Download again", "Rinee 0.3.0 | Download failed Release notes ↗ | RefreshDownload");
+    // At the window's own size, a long error leaves the buttons in sight.
+    await send("Emulation.setDeviceMetricsOverride", { width: 440, height: 190, deviceScaleFactor: 1, mobile: false });
+    const long = "error sending request for url (https://github.com/w3lt/rinee/releases/download/v0.3.1/rinee-aarch64-apple-darwin.app.tar.gz): client error (Connect): tcp connect error: Network is unreachable (os error 51)";
+    await send_(view(7, { kind: "failed", error: long, offer }));
+    await sleep(100);
+    const bottom = await evaluate(`Math.max(...[...document.querySelectorAll(".updates-actions button")].map(b => b.getBoundingClientRect().bottom))`);
+    await send("Emulation.clearDeviceMetricsOverride");
+    results.push(bottom <= 190);
+    console.log(bottom <= 190 ? "  ok  a long error leaves the window's buttons in sight" : `FAIL  a long error pushes the buttons out of the window (bottom ${bottom})`);
     await reloadApp();
   }
   {
