@@ -256,7 +256,11 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
         }
         f.write_all(bytes)?;
         f.sync_all()?;
-        fs::rename(&*made, path)
+        drop(f);
+        match old {
+            Some(_) => replace(made, path),
+            None => fs::rename(&*made, path),
+        }
     })();
     result.map_err(|e| {
         if let Some(tmp) = &tmp {
@@ -264,6 +268,48 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
         }
         format!("Cannot save {}: {e}", path.display())
     })
+}
+
+/// Puts the file `new` in the place of the file at `path`. On Windows, it
+/// takes that file's access control list, which a rename would leave for
+/// the one the folder hands down, so a document only its owner could read
+/// stays so.
+#[cfg(windows)]
+fn replace(new: &Path, path: &Path) -> std::io::Result<()> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn ReplaceFileW(
+            replaced: *const u16,
+            replacement: *const u16,
+            backup: *const u16,
+            flags: u32,
+            exclude: *mut c_void,
+            reserved: *mut c_void,
+        ) -> i32;
+    }
+    let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<u16>>();
+    let (replaced, replacement) = (wide(path), wide(new));
+    // SAFETY: both names are NUL-terminated and outlive the call, which is
+    // given no backup and null reserved pointers.
+    let done = unsafe {
+        ReplaceFileW(
+            replaced.as_ptr(),
+            replacement.as_ptr(),
+            std::ptr::null(),
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    if done == 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
+}
+
+/// Puts the file `new` in the place of the file at `path`.
+#[cfg(not(windows))]
+fn replace(new: &Path, path: &Path) -> std::io::Result<()> {
+    fs::rename(new, path)
 }
 
 /// Opens the file at `path`, which `old` describes, to write it in place:
@@ -889,6 +935,24 @@ mod tests {
         let err = open_in_place(&p, &old).unwrap_err();
         assert_eq!(err.to_string(), "the file was replaced while being saved");
         assert_eq!(fs::read_to_string(&other).unwrap(), "keep");
+        fs::remove_dir_all(d).ok();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn atomic_write_keeps_a_files_access_list() {
+        let d = temp_dir("acl");
+        let p = d.join("private.rin");
+        fs::write(&p, "old").unwrap();
+        let icacls = |args: &[&str]| std::process::Command::new("icacls").arg(&p).args(args).output().unwrap();
+        // Readable by its owner alone, whatever the folder hands down.
+        let user = std::env::var("USERNAME").unwrap();
+        assert!(icacls(&["/inheritance:r", "/grant:r", &format!("{user}:F")]).status.success());
+        let before = icacls(&[]).stdout;
+        write_atomic(&p, b"new").unwrap();
+        assert_eq!(String::from_utf8_lossy(&icacls(&[]).stdout), String::from_utf8_lossy(&before));
+        assert_eq!(fs::read_to_string(&p).unwrap(), "new");
+        assert_eq!(fs::read_dir(&d).unwrap().count(), 1, "temp file left behind");
         fs::remove_dir_all(d).ok();
     }
 
