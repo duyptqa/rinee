@@ -7,6 +7,7 @@ pub mod menu;
 mod print;
 mod recent;
 mod recovery;
+mod reopen;
 mod resources;
 mod search;
 mod theme;
@@ -35,9 +36,10 @@ struct AppState {
     /// The images `save_image` and `import_image` copied beside documents
     /// and not yet linked: those `remove_asset` may take back.
     stored: Mutex<std::collections::HashSet<PathBuf>>,
-    /// Restart to Update is quitting the app, to start the update once it
-    /// has: no window has kept its unsaved changes from the quit.
-    restarting: Mutex<bool>,
+    /// While Restart to Update quits the app (and no window has kept its
+    /// unsaved changes from the quit), the documents of the windows closed
+    /// so far, by label, to open again after the restart.
+    restart: Mutex<Option<Vec<(String, String)>>>,
 }
 
 #[derive(Serialize)]
@@ -592,7 +594,7 @@ fn restart_to_update<R: Runtime>(app: tauri::AppHandle<R>, state: State<'_, AppS
     if !update::is_ready(&app) {
         return Err("There is no update ready".to_owned());
     }
-    *state.restarting.lock().unwrap() = true;
+    *state.restart.lock().unwrap() = Some(Vec::new());
     quit(&app);
     Ok(())
 }
@@ -601,7 +603,7 @@ fn restart_to_update<R: Runtime>(app: tauri::AppHandle<R>, state: State<'_, AppS
 /// later quit doesn't restart it.
 #[tauri::command]
 fn cancel_quit(state: State<'_, AppState>) {
-    *state.restarting.lock().unwrap() = false;
+    *state.restart.lock().unwrap() = None;
 }
 
 #[tauri::command]
@@ -672,8 +674,12 @@ fn set_title<R: Runtime>(window: tauri::Window<R>, title: String) -> Result<(), 
 /// Closes the window, assuming the frontend already resolved unsaved changes.
 #[tauri::command]
 fn close_window<R: Runtime>(state: State<'_, AppState>, window: tauri::Window<R>) -> Result<(), String> {
-    state.dirty.lock().unwrap().remove(window.label());
-    state.paths.lock().unwrap().remove(window.label());
+    let label = window.label().to_owned();
+    state.dirty.lock().unwrap().remove(&label);
+    let path = state.paths.lock().unwrap().remove(&label);
+    if let (Some(closed), Some(path)) = (state.restart.lock().unwrap().as_mut(), path) {
+        closed.push((label, path));
+    }
     window.close().map_err(|e| e.to_string())
 }
 
@@ -703,6 +709,25 @@ fn open_files<R: Runtime>(app: &tauri::AppHandle<R>, paths: Vec<String>) {
         let _ = app.emit_to(&window, "open-file", first);
     }
     for path in paths {
+        let _ = new_window(app, Some(path));
+    }
+}
+
+/// Opens again the documents Restart to Update closed, each in a window
+/// of its own, but those already coming back: the file the app was
+/// launched with, and those with a recovery copy in `main` or `recovered`.
+fn reopen_documents<R: Runtime>(app: &tauri::AppHandle<R>, dir: &Path, recovered: &[String]) {
+    let state = app.state::<AppState>();
+    let launched = state.pending_open.lock().unwrap().get("main").cloned();
+    let copies = std::iter::once("main").chain(recovered.iter().map(String::as_str));
+    let open: Vec<String> = launched.into_iter().chain(copies.filter_map(|l| recovery::load(dir, l)?.path)).collect();
+    let mut documents = reopen::take(dir, &open).into_iter();
+    if !state.pending_open.lock().unwrap().contains_key("main")
+        && let Some(first) = documents.next()
+    {
+        state.pending_open.lock().unwrap().insert("main".to_owned(), first);
+    }
+    for path in documents {
         let _ = new_window(app, Some(path));
     }
 }
@@ -790,8 +815,12 @@ pub fn run() {
             *app.state::<AppState>().recent.lock().unwrap() = recent;
             // Windows that closed with unsaved work, in a crash or a forced
             // quit, come back to offer it.
-            for label in dir.map(|d| recovery::others(&d)).unwrap_or_default() {
-                let _ = open_window(app.handle(), &label);
+            let recovered = dir.as_ref().map(|d| recovery::others(d)).unwrap_or_default();
+            for label in &recovered {
+                let _ = open_window(app.handle(), label);
+            }
+            if let Ok(dir) = &dir {
+                reopen_documents(app.handle(), dir, &recovered);
             }
             update::start(app.handle());
             Ok(())
@@ -826,8 +855,14 @@ pub fn run() {
             open_files(app, paths.map(|p| p.to_string_lossy().into_owned()).collect());
         }
         if let tauri::RunEvent::Exit = &event {
-            let restart = *app.state::<AppState>().restarting.lock().unwrap();
-            update::on_exit(app, restart);
+            let restart = app.state::<AppState>().restart.lock().unwrap().take();
+            if let Some(closed) = &restart
+                && let Ok(dir) = data_dir(app)
+            {
+                // Read at the next launch, however the app comes back.
+                let _ = reopen::save(&dir, closed.clone());
+            }
+            update::on_exit(app, restart.is_some());
         }
         let _ = (app, &event);
     });

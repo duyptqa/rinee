@@ -531,14 +531,24 @@ fn restarting_needs_an_update_ready() {
         }
     });
     assert_eq!(call(&w, "restart_to_update", json!({})), Err(json!("There is no update ready")));
-    assert!(!*app.state::<AppState>().restarting.lock().unwrap());
+    assert_eq!(*app.state::<AppState>().restart.lock().unwrap(), None);
     assert_eq!(*quits.lock().unwrap(), 0);
 }
 
 #[test]
 fn a_quit_kept_from_closing_stops_the_restart() {
     let (app, w) = app();
-    *app.state::<AppState>().restarting.lock().unwrap() = true;
+    *app.state::<AppState>().restart.lock().unwrap() = Some(Vec::new());
     assert_eq!(call(&w, "cancel_quit", json!({})), Ok(Value::Null));
-    assert!(!*app.state::<AppState>().restarting.lock().unwrap());
+    assert_eq!(*app.state::<AppState>().restart.lock().unwrap(), None);
+}
+
+#[test]
+fn a_restart_remembers_the_documents_it_closes() {
+    let (app, w) = app();
+    call(&w, "set_document", json!({ "dirty": true, "path": "/docs/a.rin" })).unwrap();
+    *app.state::<AppState>().restart.lock().unwrap() = Some(Vec::new());
+    call(&w, "close_window", json!({})).unwrap();
+    let closed = app.state::<AppState>().restart.lock().unwrap().clone();
+    assert_eq!(closed, Some(vec![("main".to_owned(), "/docs/a.rin".to_owned())]));
 }
