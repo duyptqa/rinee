@@ -486,18 +486,25 @@ pub fn import_image(doc_path: &str, src: &Path) -> Result<Imported, String> {
     }
     let root = document_root(Some(doc_path));
     let canonical = |p: &Path| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let real = canonical(src);
+    let inside = real.strip_prefix(canonical(&root)).ok();
     // One already in the folder is linked in place, if Rin can name it
     // there: a name with `:` (a `/` in the Finder) is copied.
-    if let Ok(rel) = canonical(src).strip_prefix(canonical(&root))
+    if let Some(rel) = inside
         && rinee_core::rin::own_path(&rinee_core::rin::address(&relative_url(rel))).is_some()
     {
         return Ok(Imported { path: relative_url(rel), copied: false });
     }
-    let meta = fs::metadata(src).map_err(|e| format!("{}: {e}", src.display()))?;
-    if meta.len() > MAX_IMAGE_BYTES {
-        return Err(format!("{} is too large", src.display()));
+    // Any other file is copied, but not through a link out of the folder:
+    // one planted in a folder could copy any file into its assets.
+    let linked = fs::symlink_metadata(src).map_err(|e| format!("{}: {e}", src.display()))?.file_type().is_symlink();
+    if linked && inside.is_none() {
+        return Err(format!("{} is a link to a file outside the document's folder", src.display()));
     }
-    let bytes = fs::read(src).map_err(|e| format!("{}: {e}", src.display()))?;
+    if !fs::metadata(&real).is_ok_and(|m| m.is_file()) {
+        return Err(format!("{} is not a file", src.display()));
+    }
+    let bytes = read_image(&real)?;
     let name = src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     Ok(Imported { path: save_asset(doc_path, &name, &bytes)?, copied: true })
 }
@@ -774,6 +781,33 @@ mod tests {
         assert!(import_image(&doc, &outside.join("notes.txt")).is_err());
         fs::remove_dir_all(dir).ok();
         fs::remove_dir_all(outside).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dropped_link_out_of_the_documents_folder_is_not_copied() {
+        let d = temp_dir("import-link");
+        fs::create_dir_all(d.join("doc/figs")).unwrap();
+        fs::write(d.join("id_rsa"), b"secret").unwrap();
+        fs::write(d.join("doc/figs/a.png"), b"a").unwrap();
+        let root = d.join("doc");
+        std::os::unix::fs::symlink("../id_rsa", root.join("chart.png")).unwrap();
+        std::os::unix::fs::symlink("/dev/zero", root.join("zero.png")).unwrap();
+        std::os::unix::fs::symlink("figs/a.png", root.join("in.png")).unwrap();
+        let doc = root.join("doc.rin").to_string_lossy().into_owned();
+        for name in ["chart.png", "zero.png"] {
+            let err = import_image(&doc, &root.join(name)).unwrap_err();
+            assert!(err.ends_with(&format!("{name} is a link to a file outside the document's folder")), "{err}");
+        }
+        assert!(!root.join("assets").exists(), "nothing was copied");
+        // A link within the folder is linked as the file it leads to.
+        let imported = import_image(&doc, &root.join("in.png")).unwrap();
+        assert_eq!(imported, Imported { path: "figs/a.png".to_owned(), copied: false });
+        // Nor is anything but a file read, such as a FIFO.
+        let fifo = d.join("pipe.png");
+        assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+        assert!(import_image(&doc, &fifo).unwrap_err().ends_with("pipe.png is not a file"));
+        fs::remove_dir_all(d).ok();
     }
 
     // Windows names can't hold `:`.
