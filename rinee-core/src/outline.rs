@@ -101,7 +101,8 @@ mod tests {
         let src = "# Intro {#i}\n\n## Next *steps*, now!\n\n## Next steps now\n\n# Größe & Maße\n";
         let analysis = rinc::analyze(src);
         let at = |s: &str| src.find(s).unwrap();
-        let target = |name: &str| analysis.semantics().anchor(name).map(|a| a.at);
+        let index = analysis.semantics().anchor_index();
+        let target = |name: &str| index.get(name).map(|a| a.at);
         assert_eq!(target("i"), Some(0));
         assert_eq!(target("intro"), Some(0));
         assert_eq!(target("next-steps-now"), Some(at("## Next *")));

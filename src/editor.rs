@@ -965,6 +965,7 @@ impl Editor {
             missing_math: Default::default(),
             missing_images: Default::default(),
             semantics: st.analysis().semantics(),
+            anchors: Default::default(),
         };
         let text = st.text();
         let sel = st.selection().range();
@@ -1775,7 +1776,7 @@ impl Editor {
                 // A link within the document goes to its heading's text.
                 let st = self.state();
                 if let Some(start) =
-                    url.strip_prefix('#').and_then(|n| st.analysis().semantics().anchor(n)).map(|a| a.at)
+                    url.strip_prefix('#').and_then(|n| st.analysis().semantics().anchor_index().get(n)).map(|a| a.at)
                 {
                     self.go_to(start + heading_marks(&self.state().text()[start..]));
                 }
@@ -1911,6 +1912,8 @@ struct Lookup<'a> {
     numbering: &'a refs::Numbering,
     bibliography: &'a rinee_core::cite::Bibliography,
     semantics: &'a rinee_core::rinc::semantics::Semantics,
+    /// The semantics' anchors by name, made at the first `#` link.
+    anchors: std::cell::OnceCell<rinee_core::rinc::semantics::AnchorIndex<'a>>,
     /// Formulas to typeset, each with what the backend is sent of it.
     missing_math: RefCell<Vec<(MathKey, Standalone)>>,
     missing_images: RefCell<Vec<ImageKey>>,
@@ -1930,7 +1933,7 @@ impl Resources for Lookup<'_> {
     }
 
     fn has_anchor(&self, anchor: &str) -> bool {
-        self.semantics.anchor(anchor).is_some()
+        self.anchors.get_or_init(|| self.semantics.anchor_index()).get(anchor).is_some()
     }
 
     fn reference(&self, label: &str) -> RefTarget {

@@ -80,6 +80,17 @@ impl Anchor {
     }
 }
 
+/// The headings `#` links go to, by name: see [`Semantics::anchor_index`].
+pub struct AnchorIndex<'a>(std::collections::HashMap<&'a str, &'a Anchor>);
+
+impl<'a> AnchorIndex<'a> {
+    /// The heading a link to `#name` goes to: the first labeled `name`,
+    /// or else the first whose slug it is.
+    pub fn get(&self, name: &str) -> Option<&'a Anchor> {
+        self.0.get(name).copied()
+    }
+}
+
 /// What kind of thing a block numbers as.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -193,11 +204,16 @@ impl Semantics {
         &self.anchors
     }
 
-    /// The heading a link to `#name` goes to: the first labeled `name`,
-    /// or else the first whose slug it is.
-    pub fn anchor(&self, name: &str) -> Option<&Anchor> {
-        let labeled = self.anchors.iter().find(|a| a.label.as_deref() == Some(name));
-        labeled.or_else(|| self.anchors.iter().find(|a| a.slug == name))
+    /// The top-level headings by each name a `#` link can use, made once
+    /// to look up many links.
+    pub fn anchor_index(&self) -> AnchorIndex<'_> {
+        let labels = self.anchors.iter().filter_map(|a| Some((a.label.as_deref()?, a)));
+        let slugs = self.anchors.iter().map(|a| (a.slug.as_str(), a));
+        let mut index = std::collections::HashMap::new();
+        for (name, a) in labels.chain(slugs) {
+            index.entry(name).or_insert(a);
+        }
+        AnchorIndex(index)
     }
 
     /// The footnote `id`, if defined.
@@ -648,7 +664,8 @@ mod tests {
             ]
         );
         assert_eq!(s.anchors()[2].slug, "ünïcödé-title");
-        let at = |name: &str| s.anchor(name).map(|a| a.at);
+        let index = s.anchor_index();
+        let at = |name: &str| index.get(name).map(|a| a.at);
         // A label wins over a slug; then the first slug.
         assert_eq!(at("hello-world-1"), Some(s.anchors()[4].at));
         assert_eq!(at("hello-world"), Some(s.anchors()[0].at));

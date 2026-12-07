@@ -11,6 +11,7 @@ use crate::semantics::Semantics;
 pub(crate) fn check(doc: &Document, semantics: &Semantics, out: &mut Vec<Diagnostic>) {
     labels(doc, semantics, out);
     footnotes(doc, semantics, out);
+    let anchors = semantics.anchor_index();
     each_inline(&doc.blocks, &mut |i| match &i.kind {
         InlineKind::Ref(label) if semantics.target(label).is_none() => out.push(
             Diagnostic::error(i.span.clone(), format!("nothing is labeled `{label}`"))
@@ -18,7 +19,7 @@ pub(crate) fn check(doc: &Document, semantics: &Semantics, out: &mut Vec<Diagnos
         ),
         InlineKind::Link { url, .. } => {
             if let Some(anchor) = url.strip_prefix('#')
-                && semantics.anchor(anchor).is_none()
+                && anchors.get(anchor).is_none()
             {
                 out.push(
                     Diagnostic::error(i.span.clone(), format!("no heading is labeled or titled `#{anchor}`"))
@@ -156,5 +157,18 @@ mod tests {
     fn a_hash_link_needs_its_heading() {
         let d = found("# Next steps\n\n## Two {#two}\n\n[a](#next-steps) [b](#two) [c](#gone)");
         assert_eq!(d, [(true, "[c](#gone)".into(), "no heading is labeled or titled `#gone`".into())]);
+    }
+
+    #[test]
+    fn hash_links_find_their_heading_without_a_search() {
+        // Each link searched every heading.
+        let n = 50_000;
+        let headings: String = (0..n).map(|i| format!("# h{i}\n\n")).collect();
+        let links: String = (0..n).map(|i| format!("[x](#h{i})\n\n")).collect();
+        let src = format!("{headings}{links}[x](#gone)");
+        let t = std::time::Instant::now();
+        let d = found(&src);
+        assert!(t.elapsed() < std::time::Duration::from_secs(5), "{:?}", t.elapsed());
+        assert_eq!(d, [(true, "[x](#gone)".into(), "no heading is labeled or titled `#gone`".into())]);
     }
 }

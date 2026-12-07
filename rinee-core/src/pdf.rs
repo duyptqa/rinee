@@ -186,7 +186,7 @@ fn lower_checked(analysis: &Analysis, res: &dyn PdfResources) -> (pdf::Document,
     let bibliography = crate::cite::bibliography(analysis);
     let depth = cell::Cell::new(0);
     let l = Lower {
-        semantics: analysis.semantics(),
+        anchors: analysis.semantics().anchor_index(),
         numbering: &numbering,
         bibliography,
         slugs,
@@ -278,7 +278,7 @@ struct Lower<'a> {
     quotes: Quotes,
     quoter: RefCell<Quoter>,
     depth: cell::Cell<usize>,
-    semantics: &'a rinc::semantics::Semantics,
+    anchors: rinc::semantics::AnchorIndex<'a>,
     numbering: &'a Numbering,
     /// The citations and the list of sources, in the citation style.
     bibliography: crate::cite::Bibliography,
@@ -512,7 +512,7 @@ impl Lower<'_> {
                 children: self.inlines(children),
             },
             InlineKind::Link { url, children, .. } => match url.strip_prefix('#') {
-                Some(name) if self.semantics.anchor(name).is_some() => {
+                Some(name) if self.anchors.get(name).is_some() => {
                     pdf::Inline::Ref { target: name.to_owned(), children: self.inlines(children) }
                 }
                 _ => pdf::Inline::Link { url: url.clone(), children: self.inlines(children) },
