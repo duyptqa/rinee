@@ -23,6 +23,7 @@ fn app_in(data: std::path::PathBuf) -> (tauri::App<MockRuntime>, WebviewWindow<M
     let app = mock_builder()
         .manage(AppState::default())
         .manage(DataDir(data))
+        .manage(crate::update::Updates::default())
         .invoke_handler(handlers())
         .build(mock_context(noop_assets()))
         .expect("mock app");
@@ -489,4 +490,16 @@ fn renaming_follows_the_document() {
     assert_eq!(app.state::<AppState>().paths.lock().unwrap().get("main"), Some(&to));
     std::fs::remove_dir_all(dir).ok();
     std::fs::remove_dir_all(data).ok();
+}
+
+#[test]
+fn a_window_asks_for_the_update_state() {
+    let (app, w) = app();
+    let info = app.package_info();
+    let state = call(&w, "update_state", json!({})).unwrap();
+    assert_eq!(state["appName"], json!(info.name));
+    assert_eq!(state["version"], json!(info.version.to_string()));
+    assert_eq!(state["status"], json!({ "kind": "upToDate" }));
+    assert_eq!(state["includeDev"], json!(false));
+    assert_eq!(state["lastChecked"], Value::Null);
 }

@@ -10,6 +10,7 @@ mod recovery;
 mod resources;
 mod search;
 mod theme;
+mod update;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -717,6 +718,8 @@ fn handlers<R: Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + Syn
         take_pending_open,
         open_in_new_window,
         add_recent,
+        update::update_state,
+        update::check_for_updates,
     ]
 }
 
@@ -741,7 +744,9 @@ pub fn run() {
         // Only the first window comes back where it was; the others cascade
         // from whichever window opened them.
         .plugin(tauri_plugin_window_state::Builder::default().with_filter(|label| label == "main").build())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(state)
+        .manage(update::Updates::default())
         .setup(|app| {
             let dir = data_dir(app.handle());
             if let Some(look) = dir.as_ref().ok().and_then(|d| theme::load(d)) {
@@ -755,6 +760,7 @@ pub fn run() {
             for label in dir.map(|d| recovery::others(&d)).unwrap_or_default() {
                 let _ = open_window(app.handle(), &label);
             }
+            update::start(app.handle());
             Ok(())
         })
         .on_menu_event(|app, event| on_menu(app, event.id().0.as_str()))

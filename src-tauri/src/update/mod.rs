@@ -1,0 +1,182 @@
+//! Updates: found among rinee's GitHub releases, then verified, fetched
+//! and installed by tauri-plugin-updater, which only this module drives.
+//!
+//! The app keeps one update state; every change goes to every window as
+//! an `update` event, and a window that opens asks for it.
+
+mod github;
+mod release;
+mod state;
+mod version;
+
+use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde::Serialize;
+use tauri::{AppHandle, Emitter, Manager, Runtime};
+use tauri_plugin_updater::{Update, UpdaterExt};
+
+use release::Release;
+use state::{Offer, State, Status};
+use version::{Channel, Version};
+
+/// The key dev releases are signed with. Stable releases are verified with
+/// the `pubkey` of the updater's configuration, and never with this one.
+const DEV_PUBKEY: &str = "";
+
+/// The event that carries the state to the windows.
+const EVENT: &str = "update";
+
+/// How long a check of a release's manifest may take.
+const TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Default)]
+pub struct Updates {
+    inner: Mutex<Inner>,
+}
+
+#[derive(Default)]
+struct Inner {
+    state: State,
+    /// Counts changes, so a window can tell which of two states is newer.
+    revision: u64,
+    include_dev: bool,
+    /// GitHub's last answer and its ETag.
+    etag: Option<String>,
+    releases: Vec<Release>,
+    /// The checked update the state offers.
+    update: Option<Update>,
+}
+
+/// What windows show of the state.
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct View {
+    revision: u64,
+    /// The app's `productName`.
+    app_name: String,
+    /// The running version.
+    version: String,
+    include_dev: bool,
+    last_checked: Option<u64>,
+    status: Status,
+}
+
+impl Updates {
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap()
+    }
+
+    fn view<R: Runtime>(&self, app: &AppHandle<R>) -> View {
+        self.lock().view(app)
+    }
+
+    /// Changes the state with `f`, then tells every window.
+    fn change<R: Runtime, T>(&self, app: &AppHandle<R>, f: impl FnOnce(&mut Inner) -> T) -> T {
+        let (result, view) = {
+            let mut inner = self.lock();
+            let result = f(&mut inner);
+            inner.revision += 1;
+            (result, inner.view(app))
+        };
+        let _ = app.emit(EVENT, view);
+        result
+    }
+}
+
+impl Inner {
+    fn view<R: Runtime>(&self, app: &AppHandle<R>) -> View {
+        let info = app.package_info();
+        View {
+            revision: self.revision,
+            app_name: info.name.clone(),
+            version: info.version.to_string(),
+            include_dev: self.include_dev,
+            last_checked: self.state.last_checked,
+            status: self.state.status.clone(),
+        }
+    }
+}
+
+/// Checks for updates now, then keeps checking.
+pub fn start<R: Runtime>(app: &AppHandle<R>) {
+    tauri::async_runtime::spawn(check(app.clone()));
+}
+
+/// Checks for an update, and again if asked to meanwhile; does nothing
+/// while one is downloading or ready.
+async fn check<R: Runtime>(app: AppHandle<R>) {
+    let updates = app.state::<Updates>();
+    while updates.change(&app, |i| i.state.begin_check()) {
+        let found = find(&app).await;
+        let again = updates.change(&app, |i| {
+            let (offer, update) = match found {
+                Ok(Some((offer, update))) => (Ok(Some(offer)), Some(update)),
+                Ok(None) => (Ok(None), None),
+                Err(e) => (Err(e), None),
+            };
+            i.update = update;
+            i.state.checked(offer, now_ms());
+            i.state.take_again()
+        });
+        if !again {
+            break;
+        }
+    }
+}
+
+/// The newest release to update to, checked: its manifest verified to
+/// announce the tag's version, for the platform this runs on.
+async fn find<R: Runtime>(app: &AppHandle<R>) -> Result<Option<(Offer, Update)>, String> {
+    let info = app.package_info();
+    let running = Version::parse(&info.version.to_string())
+        .ok_or_else(|| format!("{} {} cannot be updated: its version is not a release's", info.name, info.version))?;
+    let updates = app.state::<Updates>();
+    let etag = updates.lock().etag.clone();
+    let answer = github::fetch(&format!("{}/{}", info.name, info.version), etag.as_deref()).await?;
+    let newest = {
+        let mut inner = updates.lock();
+        if let github::Answer::Changed { etag, releases } = answer {
+            inner.etag = etag;
+            inner.releases = releases;
+        }
+        release::newest(&inner.releases, &running, inner.include_dev).cloned()
+    };
+    let Some(release) = newest else { return Ok(None) };
+    let update = check_release(app, &release).await?;
+    Ok(Some((Offer { version: release.version.clone(), notes_url: release.notes_url() }, update)))
+}
+
+/// The update `release` makes, from its manifest, verified with its
+/// channel's key; refused unless the manifest announces the tag's version,
+/// so the key the tag chose is the one its files are verified with.
+async fn check_release<R: Runtime>(app: &AppHandle<R>, release: &Release) -> Result<Update, String> {
+    let url = release.manifest_url().parse().map_err(|e| format!("{e}"))?;
+    let mut builder = app.updater_builder().endpoints(vec![url]).map_err(|e| e.to_string())?.timeout(TIMEOUT);
+    if release.channel() == Channel::Dev {
+        builder = builder.pubkey(DEV_PUBKEY);
+    }
+    let checked = builder.build().map_err(|e| e.to_string())?.check().await.map_err(|e| e.to_string())?;
+    let tag = &release.tag;
+    let update = checked.ok_or_else(|| format!("Release {tag} announces a version not newer than this one"))?;
+    if Version::parse(&update.version).as_ref() != Some(&release.version) {
+        return Err(format!("Release {tag} announces version {}", update.version));
+    }
+    Ok(update)
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+
+/// The update state, for a window that opens.
+#[tauri::command]
+pub fn update_state<R: Runtime>(app: AppHandle<R>) -> View {
+    app.state::<Updates>().view(&app)
+}
+
+/// Checks for updates (the Check for Updates window's Refresh).
+#[tauri::command]
+pub fn check_for_updates<R: Runtime>(app: AppHandle<R>) {
+    tauri::async_runtime::spawn(check(app));
+}
