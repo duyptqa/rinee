@@ -1116,3 +1116,45 @@ code.i {
     color: HighlightText;
   }
 }
+
+/* The Check for Updates window. */
+.updates {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  height: 100vh;
+  padding: 16px 20px;
+  font: 13px/1.45 var(--font-ui);
+}
+.updates p {
+  margin: 0;
+}
+.updates-running {
+  color: var(--muted);
+}
+.updates-status.failed {
+  color: var(--caution);
+}
+.updates-notes {
+  color: var(--accent);
+  white-space: nowrap;
+}
+.updates-dev {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.updates-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: auto;
+}
+.updates-actions .default {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.updates-actions button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}

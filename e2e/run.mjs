@@ -960,6 +960,7 @@ try {
         if (cmd === "import_image") return { path: args.path.split("/").pop(), copied: false };
         if (cmd === "take_recovery") return preset("recovery", null);
         if (cmd === "custom_css") return preset("css", "");
+        if (cmd === "update_state") return preset("update", null);
         if (cmd === "show_document") return preset("shown", false);
         if (cmd === "read_file") return { path: args.path, text: preset("disk", ""), modified: preset("modified", 1) };
         if (cmd === "file_modified") return preset("modified", 1);
@@ -991,7 +992,7 @@ try {
         if (cmd === "image_src") throw "unavailable";
         return null;
       } },
-      webviewWindow: { getCurrentWebviewWindow: () => ({ listen: async (name, cb) => { (__listeners[name] ??= []).push(cb); return () => {}; } }) },
+      webviewWindow: { getCurrentWebviewWindow: () => ({ label: preset("label", "main"), listen: async (name, cb) => { (__listeners[name] ??= []).push(cb); return () => {}; } }) },
       dialog: { save: async (options) => { __calls.push("dialog_save"); __args.dialog_save = options; return preset("savePath", "/docs/report.rin"); }, open: async () => { __calls.push("dialog_open"); return window.__openPath ?? null; }, message: async (message) => { __args.dialog_message = message; document.activeElement?.blur(); return preset("answer", "Ok"); } },
       // As the opener's default scope: web, mail and phone links.
       opener: { openUrl: async (url) => {
@@ -2583,6 +2584,51 @@ try {
     const ok = opened === "/docs/a.rin" && saved === "/docs/report.rin";
     results.push(ok);
     console.log(ok ? "  ok  opened and saved documents are remembered" : `FAIL  opened and saved documents are remembered (${opened}, ${saved})`);
+  }
+
+  console.log("updates");
+  {
+    // The Check for Updates window: this page, in the window labelled "updates".
+    const view = (revision, status, extra = {}) => ({ revision, appName: "Rinee", version: "0.3.0", includeDev: false, lastChecked: null, status, notice: null, ...extra });
+    const offer = { version: "0.3.1", notesUrl: "https://github.com/w3lt/rinee/releases/tag/v0.3.1" };
+    await evaluate(`sessionStorage.clear(); sessionStorage.setItem("label", '"updates"'); sessionStorage.setItem("update", ${JSON.stringify(JSON.stringify(view(1, { kind: "upToDate" })))})`);
+    await send("Page.reload");
+    for (let i = 0; i < 100 && !(await evaluate("!!document.querySelector('.updates-actions')").catch(() => false)); i++) await sleep(100);
+    const shown = () => evaluate(`[".updates-running", ".updates-status", ".updates-actions"].map(s => document.querySelector(s)?.textContent).join(" | ")`);
+    const send_ = (v) => evaluate(`__listeners.update.forEach(f => f({ payload: ${JSON.stringify(v)} }))`);
+    const check = async (name, want) => {
+      const got = await shown();
+      results.push(got === want);
+      console.log(got === want ? `  ok  ${name}` : `FAIL  ${name}: ${got}`);
+    };
+    await check("the window shows the running version and the state", "Rinee 0.3.0 | Rinee is up to date. | Refresh");
+    await send_(view(2, { kind: "available", offer }, { lastChecked: new Date(2026, 11, 7, 14, 5).getTime() }));
+    await sleep(50);
+    await check("an available update offers Download and its notes", "Rinee 0.3.0 · checked 14:05 | Rinee 0.3.1 is available. Release notes ↗ | RefreshDownload");
+    await send_(view(1, { kind: "upToDate" }));
+    await sleep(50);
+    await check("an older state arriving late is ignored", "Rinee 0.3.0 · checked 14:05 | Rinee 0.3.1 is available. Release notes ↗ | RefreshDownload");
+    await evaluate(`__calls.length = 0; document.querySelector(".updates-notes").click(); document.querySelector(".updates-actions .default").click(); document.querySelector(".updates-dev input").click()`);
+    await sleep(50);
+    const asked = await evaluate(`${calls("open_release_notes", "download_update", "set_include_dev")} + " " + JSON.stringify(__args.set_include_dev)`);
+    results.push(asked === `open_release_notes,download_update,set_include_dev {"include":true}`);
+    console.log(results.at(-1) ? "  ok  the window's buttons ask the backend" : `FAIL  the window's buttons: ${asked}`);
+    await send_(view(3, { kind: "downloading", offer, percent: 42 }));
+    await sleep(50);
+    const refresh = await evaluate(`document.querySelector(".updates-actions button").disabled`);
+    await check("a download shows its progress", "Rinee 0.3.0 | Downloading Rinee 0.3.1… 42% Release notes ↗ | Refresh");
+    results.push(refresh);
+    console.log(refresh ? "  ok  Refresh waits for the download" : "FAIL  Refresh is enabled during a download");
+    await send_(view(4, { kind: "ready", offer }));
+    await sleep(50);
+    await check("a ready update offers Restart to Update", "Rinee 0.3.0 | Rinee 0.3.1 is ready. Release notes ↗ | RefreshRestart to Update");
+    await send_(view(5, { kind: "failed", error: "Cannot reach GitHub", offer: null }));
+    await sleep(50);
+    await check("a failed check says why", "Rinee 0.3.0 | Cannot reach GitHub | Refresh");
+    await send_(view(6, { kind: "failed", error: "Download failed", offer }));
+    await sleep(50);
+    await check("a failed download offers Download again", "Rinee 0.3.0 | Download failed Release notes ↗ | RefreshDownload");
+    await reloadApp();
   }
 
   if (process.env.SCREENSHOT) {
