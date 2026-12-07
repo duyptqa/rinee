@@ -9,12 +9,21 @@ use rinc::math::library::{Class, Structure, Style};
 
 pub use rinc::math::library;
 
+/// Formulas longer than this, in bytes, are shown as written: each glyph
+/// of an SVG is an outline of its own, hundreds of bytes long, so a
+/// formula as long as a document can be would take gigabytes.
+const MAX_SVG_SOURCE: usize = 16 * 1024;
+
 /// The Rin formula `formula` typeset as SVG, as the PDF sets it (see
 /// `rinpdf::formula_svg`), its text in `font`, the family the front matter
 /// names; `None` when the PDF sets it as written, because it has errors or
-/// holds what rinpdf doesn't typeset yet. A family that can't set the text
-/// leaves it in STIX Two Text here; the PDF's export says why.
+/// holds what rinpdf doesn't typeset yet, or when it is longer than
+/// `MAX_SVG_SOURCE` bytes. A family that can't set the text leaves it in STIX
+/// Two Text here; the PDF's export says why.
 pub fn to_svg(formula: &rinc::math::Standalone, font: Option<&rinpdf::doc::Family>) -> Option<String> {
+    if formula.source.len() > MAX_SVG_SOURCE {
+        return None;
+    }
     let display = formula.mode == Mode::Display;
     match typeset(&formula.source, &formula.parsed).0 {
         rinpdf::doc::Formula::Set(math) => {
@@ -342,6 +351,17 @@ mod tests {
         let mono = std::sync::Arc::new(include_bytes!("../../rinpdf/fonts/NotoSansMono-Regular.ttf").to_vec());
         let mono = rinpdf::doc::Family::find("Noto Sans Mono", [mono]).unwrap();
         assert_ne!(to_svg("\"if\" x", false, Some(&mono)), to_svg("\"if\" x", false, None));
+    }
+
+    #[test]
+    fn formulas_too_long_to_draw_are_written_out() {
+        // Each digit was a few hundred bytes of SVG, without end.
+        let svg = to_svg(&"1".repeat(MAX_SVG_SOURCE), false, None).unwrap();
+        assert!(svg.len() < 8 * 1024 * 1024, "{}", svg.len());
+        let t = std::time::Instant::now();
+        assert_eq!(to_svg(&"1".repeat(MAX_SVG_SOURCE + 1), false, None), None);
+        assert_eq!(to_svg(&"1".repeat(1_000_000), true, None), None);
+        assert!(t.elapsed() < std::time::Duration::from_secs(5), "{:?}", t.elapsed());
     }
 
     #[test]
