@@ -503,3 +503,10 @@ fn a_window_asks_for_the_update_state() {
     assert_eq!(state["includeDev"], json!(false));
     assert_eq!(state["lastChecked"], Value::Null);
 }
+
+#[test]
+fn nothing_downloads_without_an_update() {
+    let (_app, w) = app();
+    assert_eq!(call(&w, "download_update", json!({})), Err(json!("There is no update to download")));
+    assert_eq!(call(&w, "update_state", json!({})).unwrap()["status"], json!({ "kind": "upToDate" }));
+}

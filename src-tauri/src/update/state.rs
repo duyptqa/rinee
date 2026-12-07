@@ -18,8 +18,24 @@ pub struct Offer {
 pub enum Status {
     UpToDate,
     Checking,
-    Available { offer: Offer },
-    Failed { error: String },
+    Available {
+        offer: Offer,
+    },
+    /// `percent` is unknown when the size is.
+    Downloading {
+        offer: Offer,
+        percent: Option<u8>,
+    },
+    /// Downloaded and verified: applied by restarting.
+    Ready {
+        offer: Offer,
+    },
+    /// A check failed, or a download (then `offer` is what to download
+    /// again).
+    Failed {
+        error: String,
+        offer: Option<Offer>,
+    },
 }
 
 #[derive(Debug)]
@@ -39,13 +55,14 @@ impl Default for State {
 
 impl State {
     /// Starts a check, unless one runs already (then it runs again once
-    /// that one ends).
+    /// that one ends) or an update is downloading or ready.
     pub fn begin_check(&mut self) -> bool {
         match self.status {
             Status::Checking => {
                 self.again = true;
                 false
             }
+            Status::Downloading { .. } | Status::Ready { .. } => false,
             Status::UpToDate | Status::Available { .. } | Status::Failed { .. } => {
                 self.status = Status::Checking;
                 true
@@ -61,8 +78,35 @@ impl State {
                 self.status = offer.map_or(Status::UpToDate, |offer| Status::Available { offer });
                 self.last_checked = Some(now);
             }
-            Err(error) => self.status = Status::Failed { error },
+            Err(error) => self.status = Status::Failed { error, offer: None },
         }
+    }
+
+    /// Starts downloading the update offered, if one is; returns it.
+    pub fn begin_download(&mut self) -> Option<Offer> {
+        let (Status::Available { offer } | Status::Failed { offer: Some(offer), .. }) = &self.status else {
+            return None;
+        };
+        let offer = offer.clone();
+        self.status = Status::Downloading { offer: offer.clone(), percent: None };
+        Some(offer)
+    }
+
+    /// How far the download is.
+    pub fn progress(&mut self, done: Option<u8>) {
+        if let Status::Downloading { percent, .. } = &mut self.status {
+            *percent = done;
+        }
+    }
+
+    /// Ends the download: the update is ready, or failed to download.
+    pub fn downloaded(&mut self, result: Result<(), String>) {
+        let Status::Downloading { offer, .. } = &self.status else { return };
+        let offer = offer.clone();
+        self.status = match result {
+            Ok(()) => Status::Ready { offer },
+            Err(error) => Status::Failed { error, offer: Some(offer) },
+        };
     }
 
     /// Whether a check was asked for during the last one; asks only once.
@@ -101,7 +145,7 @@ mod tests {
         state.checked(Ok(None), 10);
         assert!(state.begin_check());
         state.checked(Err("offline".to_owned()), 20);
-        assert_eq!(state.status, Status::Failed { error: "offline".to_owned() });
+        assert_eq!(state.status, Status::Failed { error: "offline".to_owned(), offer: None });
         assert_eq!(state.last_checked, Some(10));
         assert!(state.begin_check());
     }
@@ -115,5 +159,39 @@ mod tests {
         state.checked(Ok(None), 10);
         assert!(state.take_again());
         assert!(!state.take_again());
+    }
+
+    #[test]
+    fn a_download_makes_the_update_ready() {
+        let mut state = State::default();
+        assert_eq!(state.begin_download(), None);
+        assert!(state.begin_check());
+        state.checked(Ok(Some(offer("0.3.0"))), 10);
+        assert_eq!(state.begin_download(), Some(offer("0.3.0")));
+        assert_eq!(state.status, Status::Downloading { offer: offer("0.3.0"), percent: None });
+        assert_eq!(state.begin_download(), None);
+        state.progress(Some(42));
+        assert_eq!(state.status, Status::Downloading { offer: offer("0.3.0"), percent: Some(42) });
+        // Checks wait for the restart now.
+        assert!(!state.begin_check());
+        state.downloaded(Ok(()));
+        assert_eq!(state.status, Status::Ready { offer: offer("0.3.0") });
+        assert!(!state.begin_check());
+        assert!(!state.take_again());
+        assert_eq!(state.begin_download(), None);
+    }
+
+    #[test]
+    fn a_failed_download_can_be_tried_again() {
+        let mut state = State::default();
+        assert!(state.begin_check());
+        state.checked(Ok(Some(offer("0.3.0"))), 10);
+        state.begin_download();
+        state.downloaded(Err("disk full".to_owned()));
+        assert_eq!(state.status, Status::Failed { error: "disk full".to_owned(), offer: Some(offer("0.3.0")) });
+        assert_eq!(state.begin_download(), Some(offer("0.3.0")));
+        // A check after a failed download may find the same update again.
+        state.downloaded(Err("disk full".to_owned()));
+        assert!(state.begin_check());
     }
 }

@@ -720,6 +720,7 @@ fn handlers<R: Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + Syn
         add_recent,
         update::update_state,
         update::check_for_updates,
+        update::download_update,
     ]
 }
 
@@ -791,6 +792,10 @@ pub fn run() {
         if let tauri::RunEvent::Opened { urls } = &event {
             let paths = urls.iter().filter_map(|u| u.to_file_path().ok());
             open_files(app, paths.map(|p| p.to_string_lossy().into_owned()).collect());
+        }
+        #[cfg(not(target_os = "macos"))]
+        if let tauri::RunEvent::Exit = &event {
+            update::on_exit(app);
         }
         let _ = (app, &event);
     });

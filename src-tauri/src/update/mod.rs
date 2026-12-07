@@ -46,6 +46,10 @@ struct Inner {
     releases: Vec<Release>,
     /// The checked update the state offers.
     update: Option<Update>,
+    /// The update downloaded, where it waits for the app to exit: a
+    /// running app can't be replaced there.
+    #[cfg(not(target_os = "macos"))]
+    installer: Option<(Update, Vec<u8>)>,
 }
 
 /// What windows show of the state.
@@ -165,6 +169,53 @@ async fn check_release<R: Runtime>(app: &AppHandle<R>, release: &Release) -> Res
     Ok(update)
 }
 
+/// Downloads `update`, which the plugin verifies, and makes it ready.
+async fn download<R: Runtime>(app: AppHandle<R>, update: Update) {
+    let updates = app.state::<Updates>();
+    let (mut received, mut shown) = (0u64, None);
+    let on_chunk = |chunk: usize, total: Option<u64>| {
+        received += chunk as u64;
+        let percent = total.filter(|&t| t > 0).map(|t| (received.min(t) * 100 / t) as u8);
+        if percent != shown {
+            shown = percent;
+            updates.change(&app, |i| i.state.progress(percent));
+        }
+    };
+    let result = match update.download(on_chunk, || {}).await {
+        Ok(bytes) => apply(&app, update, bytes).await,
+        Err(e) => Err(e.to_string()),
+    };
+    updates.change(&app, |i| i.state.downloaded(result));
+}
+
+/// Installs the update now: the app runs on from what it already loaded
+/// and is the new version once restarted.
+#[cfg(target_os = "macos")]
+async fn apply<R: Runtime>(_app: &AppHandle<R>, update: Update, bytes: Vec<u8>) -> Result<(), String> {
+    // Off the main thread: the plugin may need it to ask for a password.
+    let installed = tauri::async_runtime::spawn_blocking(move || update.install(bytes));
+    installed.await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())
+}
+
+/// Keeps the update until the app exits (see `on_exit`).
+#[cfg(not(target_os = "macos"))]
+async fn apply<R: Runtime>(app: &AppHandle<R>, update: Update, bytes: Vec<u8>) -> Result<(), String> {
+    app.state::<Updates>().lock().installer = Some((update, bytes));
+    Ok(())
+}
+
+/// Installs the update kept until the app exits, if any. The installer
+/// runs once the app has exited, which the plugin does now, and leaves
+/// the app closed.
+#[cfg(not(target_os = "macos"))]
+pub fn on_exit<R: Runtime>(app: &AppHandle<R>) {
+    let installer = app.state::<Updates>().lock().installer.take();
+    if let Some((update, bytes)) = installer {
+        // The app is exiting: there is no window left to say it failed.
+        let _ = update.restart_after_install(false).install(bytes);
+    }
+}
+
 fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
@@ -179,4 +230,16 @@ pub fn update_state<R: Runtime>(app: AppHandle<R>) -> View {
 #[tauri::command]
 pub fn check_for_updates<R: Runtime>(app: AppHandle<R>) {
     tauri::async_runtime::spawn(check(app));
+}
+
+/// Downloads the update offered, in the background.
+#[tauri::command]
+pub fn download_update<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
+    let started = app.state::<Updates>().change(&app, |i| {
+        let update = i.update.clone()?;
+        i.state.begin_download().map(|_| update)
+    });
+    let update = started.ok_or_else(|| "There is no update to download".to_owned())?;
+    tauri::async_runtime::spawn(download(app, update));
+    Ok(())
 }
