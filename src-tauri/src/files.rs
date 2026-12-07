@@ -510,9 +510,22 @@ pub fn import_image(doc_path: &str, src: &Path) -> Result<Imported, String> {
 }
 
 /// Writes `bytes` into the assets folder under a free variant of `name`.
+/// The folder may be a link, but only to a folder in the document's: one
+/// planted out of it would put images elsewhere.
 fn save_asset(doc_path: &str, name: &str, bytes: &[u8]) -> Result<String, String> {
-    let dir = document_root(Some(doc_path)).join(ASSETS_DIR);
-    fs::create_dir_all(&dir).map_err(|e| format!("Cannot create {}: {e}", dir.display()))?;
+    let root = document_root(Some(doc_path));
+    let dir = root.join(ASSETS_DIR);
+    match fs::create_dir(&dir) {
+        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => {
+            return Err(format!("Cannot create {}: {e}", dir.display()));
+        }
+        _ => {}
+    }
+    let root = fs::canonicalize(&root).map_err(|e| format!("{}: {e}", root.display()))?;
+    let dir = fs::canonicalize(&dir)
+        .ok()
+        .filter(|d| d.starts_with(&root) && d.is_dir())
+        .ok_or_else(|| format!("{ASSETS_DIR} is not a folder in the document's folder"))?;
     let path = unique_path(&dir, &sanitize_file_name(name));
     write_atomic(&path, bytes)?;
     Ok(format!("{ASSETS_DIR}/{}", path.file_name().unwrap_or_default().to_string_lossy()))
@@ -781,6 +794,28 @@ mod tests {
         assert!(import_image(&doc, &outside.join("notes.txt")).is_err());
         fs::remove_dir_all(dir).ok();
         fs::remove_dir_all(outside).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn images_are_saved_only_in_the_documents_folder() {
+        let d = temp_dir("assets-link");
+        fs::create_dir_all(d.join("doc/media")).unwrap();
+        fs::create_dir_all(d.join("shared")).unwrap();
+        let doc = d.join("doc/doc.rin").to_string_lossy().into_owned();
+        let url = format!("data:image/png;base64,{}", base64(b"png-bytes"));
+        let refused = "assets is not a folder in the document's folder";
+        for target in ["../shared", "../shared/new", "../../outside"] {
+            std::os::unix::fs::symlink(target, d.join("doc/assets")).unwrap();
+            assert_eq!(save_image_data(&doc, "image.png", &url).unwrap_err(), refused, "{target}");
+            fs::remove_file(d.join("doc/assets")).unwrap();
+        }
+        assert_eq!(fs::read_dir(d.join("shared")).unwrap().count(), 0, "an image was saved outside");
+        // A link to a folder in the document's own is used.
+        std::os::unix::fs::symlink("media", d.join("doc/assets")).unwrap();
+        assert_eq!(save_image_data(&doc, "image.png", &url).unwrap(), "assets/image.png");
+        assert_eq!(fs::read(d.join("doc/media/image.png")).unwrap(), b"png-bytes");
+        fs::remove_dir_all(d).ok();
     }
 
     #[cfg(unix)]
