@@ -486,11 +486,23 @@ fn rebuild_menu<R: Runtime>(app: &tauri::AppHandle<R>) -> Result<(), String> {
     Ok(())
 }
 
-/// The window menu commands act on: the focused one, or any.
+/// Whether the window labelled `label` shows a document: `main` and those
+/// `new_window` opens (not the Check for Updates window).
+fn is_document(label: &str) -> bool {
+    label == "main" || label.starts_with("doc-")
+}
+
+/// The labels of the document windows.
+fn document_windows<R: Runtime>(app: &tauri::AppHandle<R>) -> Vec<String> {
+    app.webview_windows().into_keys().filter(|l| is_document(l)).collect()
+}
+
+/// The document window menu commands act on: the focused one, or any.
 fn active_window<R: Runtime>(app: &tauri::AppHandle<R>) -> Option<String> {
     let windows = app.webview_windows();
-    let focused = windows.iter().find(|(_, w)| w.is_focused().unwrap_or(false));
-    focused.or_else(|| windows.iter().next()).map(|(label, _)| label.clone())
+    let mut documents = windows.iter().filter(|(label, _)| is_document(label));
+    let focused = documents.clone().find(|(_, w)| w.is_focused().unwrap_or(false));
+    focused.or_else(|| documents.next()).map(|(label, _)| label.clone())
 }
 
 /// Opens another window, with an empty document or the file at `path`;
@@ -572,6 +584,8 @@ fn on_menu<R: Runtime>(app: &tauri::AppHandle<R>, id: &str) {
         let _ = set_recent(app, Vec::new());
     } else if id == menu::NEW_WINDOW {
         let _ = new_window(app, None);
+    } else if id == menu::CHECK_FOR_UPDATES {
+        let _ = update::show_window(app);
     } else if id == menu::QUIT {
         quit(app);
     } else {
@@ -579,11 +593,16 @@ fn on_menu<R: Runtime>(app: &tauri::AppHandle<R>, id: &str) {
     }
 }
 
-/// Asks every window to close, each once its unsaved changes are
-/// resolved: the app quits when none is left.
+/// Asks every document window to close, each once its unsaved changes
+/// are resolved: the app quits when none is left (see `on_window_event`).
 fn quit<R: Runtime>(app: &tauri::AppHandle<R>) {
-    for label in app.webview_windows().keys() {
-        let _ = app.emit_to(label, "menu", menu::QUIT);
+    let documents = document_windows(app);
+    if documents.is_empty() {
+        app.exit(0);
+        return;
+    }
+    for label in documents {
+        let _ = app.emit_to(&label, "menu", menu::QUIT);
     }
 }
 
@@ -778,6 +797,7 @@ fn handlers<R: Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + Syn
         update::dismiss_update_notice,
         restart_to_update,
         cancel_quit,
+        update::open_release_notes,
     ]
 }
 
@@ -840,6 +860,13 @@ pub fn run() {
                 state.pending_open.lock().unwrap().remove(window.label());
                 state.dirty.lock().unwrap().remove(window.label());
                 state.paths.lock().unwrap().remove(window.label());
+                // The app quits with its last document window.
+                let app = window.app_handle();
+                if document_windows(app).iter().all(|l| l == window.label())
+                    && let Some(updates) = app.get_webview_window(update::WINDOW)
+                {
+                    let _ = updates.close();
+                }
             }
             _ => {}
         })

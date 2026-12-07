@@ -103,12 +103,23 @@ impl State {
         }
     }
 
+    /// The release offered, downloading or ready, if any.
+    pub fn offer(&self) -> Option<&Offer> {
+        match &self.status {
+            Status::Available { offer }
+            | Status::Downloading { offer, .. }
+            | Status::Ready { offer }
+            | Status::Failed { offer: Some(offer), .. } => Some(offer),
+            Status::UpToDate | Status::Checking | Status::Failed { offer: None, .. } => None,
+        }
+    }
+
     /// Starts downloading the update offered, if one is; returns it.
     pub fn begin_download(&mut self) -> Option<Offer> {
-        let (Status::Available { offer } | Status::Failed { offer: Some(offer), .. }) = &self.status else {
+        if !matches!(self.status, Status::Available { .. } | Status::Failed { offer: Some(_), .. }) {
             return None;
-        };
-        let offer = offer.clone();
+        }
+        let offer = self.offer()?.clone();
         self.status = Status::Downloading { offer: offer.clone(), percent: None };
         Some(offer)
     }
@@ -291,5 +302,25 @@ mod tests {
         assert!(state.begin_check());
         state.checked(Err("offline".to_owned()), 0);
         assert_eq!(state.notice(), None);
+    }
+
+    #[test]
+    fn the_release_offered_is_the_one_downloading_or_ready() {
+        let mut state = State::default();
+        assert_eq!(state.offer(), None);
+        found(&mut state, "0.3.0");
+        assert_eq!(state.offer(), Some(&offer("0.3.0")));
+        state.begin_download();
+        assert_eq!(state.offer(), Some(&offer("0.3.0")));
+        state.downloaded(Err("offline".to_owned()));
+        assert_eq!(state.offer(), Some(&offer("0.3.0")));
+        state.begin_download();
+        state.downloaded(Ok(()));
+        assert_eq!(state.offer(), Some(&offer("0.3.0")));
+        let mut state = State::default();
+        assert!(state.begin_check());
+        assert_eq!(state.offer(), None);
+        state.checked(Err("offline".to_owned()), 0);
+        assert_eq!(state.offer(), None);
     }
 }

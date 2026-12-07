@@ -552,3 +552,9 @@ fn a_restart_remembers_the_documents_it_closes() {
     let closed = app.state::<AppState>().restart.lock().unwrap().clone();
     assert_eq!(closed, Some(vec![("main".to_owned(), "/docs/a.rin".to_owned())]));
 }
+
+#[test]
+fn release_notes_open_only_for_a_release_offered() {
+    let (_app, w) = app();
+    assert_eq!(call(&w, "open_release_notes", json!({})), Err(json!("There is no release to show")));
+}

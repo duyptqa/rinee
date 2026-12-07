@@ -26,6 +26,9 @@ use version::{Channel, Version};
 /// the `pubkey` of the updater's configuration, and never with this one.
 const DEV_PUBKEY: &str = "";
 
+/// The label of the Check for Updates window.
+pub const WINDOW: &str = "updates";
+
 /// The event that carries the state to the windows.
 const EVENT: &str = "update";
 
@@ -294,4 +297,29 @@ pub fn set_include_dev<R: Runtime>(app: AppHandle<R>, include: bool) {
 #[tauri::command]
 pub fn dismiss_update_notice<R: Runtime>(app: AppHandle<R>) {
     app.state::<Updates>().change(&app, |i| i.state.dismiss());
+}
+
+/// Opens the Check for Updates window, or brings it forward.
+pub fn show_window<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
+    if let Some(window) = app.get_webview_window(WINDOW) {
+        let _ = window.unminimize();
+        return window.set_focus().map_err(|e| e.to_string());
+    }
+    tauri::WebviewWindowBuilder::new(app, WINDOW, tauri::WebviewUrl::default())
+        .title("Check for Updates")
+        .inner_size(440.0, 190.0)
+        .resizable(false)
+        .minimizable(false)
+        .maximizable(false)
+        .build()
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Opens the notes of the release offered in the browser.
+#[tauri::command]
+pub fn open_release_notes<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
+    let url = app.state::<Updates>().lock().state.offer().map(|o| o.notes_url.clone());
+    let url = url.ok_or_else(|| "There is no release to show".to_owned())?;
+    tauri_plugin_opener::open_url(&url, None::<&str>).map_err(|e| format!("Cannot open {url}: {e}"))
 }
